@@ -270,11 +270,7 @@ TESSERA_FN u32 prmt(u32 a, u32 b, u32 sel) {
     return out;
 }
 
-TESSERA_FN u32 ld_nc_u32(const u8* p) {
-    u32 out;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(out) : "l"(p));
-    return out;
-}
+// `ld_nc_u32` lives in `tessera::mma`.
 
 TESSERA_FN float4 ld_cg_f4(const float* p) {
     float4 out;

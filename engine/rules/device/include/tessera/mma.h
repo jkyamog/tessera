@@ -29,10 +29,24 @@ TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
                      : "l"(p), "l"(pol));
         return;
     }
-#endif
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
                  : "l"(p));
+#else
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+                 : "l"(p));
+#endif
+}
+
+TESSERA_FN u32 ld_nc_u32(const u8* p) {
+    u32 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(out) : "l"(p));
+#else
+    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(out) : "l"(p));
+#endif
+    return out;
 }
 
 TESSERA_FN float f16_to_f32(u32 h) {
@@ -90,13 +104,61 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+// Volta m8n8k4 tensor-core implementation of m16n8k16 f16 MMA.
+static __device__ __noinline__ void mma_m16n8k16_sm70(
+    float d[4], u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    constexpr u32 FULL = 0xFFFFFFFFu;
+    u32 lane = threadIdx.x & 31u;
+    u32 r = (lane & 3u) | ((lane & 16u) >> 2u);
+    u32 qp = (lane >> 2u) & 3u;
+    u32 src0 = (r << 2u) | ((qp & 1u) << 1u);
+    u32 src1 = src0 | 1u;
+    bool hi_k = qp >= 2u;
+    u32 qb0 = hi_k ? __shfl_sync(FULL, b1, src0) : __shfl_sync(FULL, b0, src0);
+    u32 qb1 = hi_k ? __shfl_sync(FULL, b1, src1) : __shfl_sync(FULL, b0, src1);
+    u32 qa00 = hi_k ? __shfl_sync(FULL, a2, src0) : __shfl_sync(FULL, a0, src0);
+    u32 qa01 = hi_k ? __shfl_sync(FULL, a2, src1) : __shfl_sync(FULL, a0, src1);
+    u32 qa10 = hi_k ? __shfl_sync(FULL, a3, src0) : __shfl_sync(FULL, a1, src0);
+    u32 qa11 = hi_k ? __shfl_sync(FULL, a3, src1) : __shfl_sync(FULL, a1, src1);
+    float d0[8] = {}, d1[8] = {};
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(d0[0]), "+f"(d0[1]), "+f"(d0[2]), "+f"(d0[3]),
+          "+f"(d0[4]), "+f"(d0[5]), "+f"(d0[6]), "+f"(d0[7])
+        : "r"(qa00), "r"(qa01), "r"(qb0), "r"(qb1));
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(d1[0]), "+f"(d1[1]), "+f"(d1[2]), "+f"(d1[3]),
+          "+f"(d1[4]), "+f"(d1[5]), "+f"(d1[6]), "+f"(d1[7])
+        : "r"(qa10), "r"(qa11), "r"(qb0), "r"(qb1));
+    u32 hi4 = qp & 1u, hi8 = qp >> 1u;
+    u32 rg = lane >> 2u, cg = lane & 3u;
+    u32 src_d = ((rg & 4u) << 2u) | ((rg & 2u) << 2u) | ((cg & 2u) << 1u) | ((cg & 1u) << 1u) | (rg & 1u);
+    auto red = [&](const float v[8], float& o0, float& o1) {
+        float p0 = (hi4 ? v[4] : v[0]) + __shfl_xor_sync(FULL, hi4 ? v[0] : v[4], 4);
+        float p1 = (hi4 ? v[5] : v[1]) + __shfl_xor_sync(FULL, hi4 ? v[1] : v[5], 4);
+        float p2 = (hi4 ? v[6] : v[2]) + __shfl_xor_sync(FULL, hi4 ? v[2] : v[6], 4);
+        float p3 = (hi4 ? v[7] : v[3]) + __shfl_xor_sync(FULL, hi4 ? v[3] : v[7], 4);
+        float q0 = (hi8 ? p2 : p0) + __shfl_xor_sync(FULL, hi8 ? p0 : p2, 8);
+        float q1 = (hi8 ? p3 : p1) + __shfl_xor_sync(FULL, hi8 ? p1 : p3, 8);
+        o0 += __shfl_sync(FULL, q0, src_d);
+        o1 += __shfl_sync(FULL, q1, src_d);
+    };
+    red(d0, d[0], d[1]);
+    red(d1, d[2], d[3]);
+}
+#endif
+
 TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -105,6 +167,103 @@ TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    mma_m16n8k16_sm70(d, a[0], a[1], a[2], a[3], b[0], b[1]);
+#else
+    (void)d; (void)a; (void)b;
+#endif
+}
+
+// Clamped bf16x2 to f16x2 conversion for pre-Ampere MMA.
+TESSERA_FN u32 bf16x2_to_f16x2(u32 b2) {
+    return prim::to_fp16x2(__uint_as_float(b2 << 16u), __uint_as_float(b2 & 0xFFFF0000u));
+}
+
+TESSERA_FN void mma_bf16_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    u32 fa[4] = {bf16x2_to_f16x2(a[0]), bf16x2_to_f16x2(a[1]),
+                 bf16x2_to_f16x2(a[2]), bf16x2_to_f16x2(a[3])};
+    u32 fb[2] = {bf16x2_to_f16x2(b[0]), bf16x2_to_f16x2(b[1])};
+    mma_m16n8k16(d, fa, fb);
+#endif
+}
+
+TESSERA_FN void ldmatrix_x2(u32 d[2], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, off = (lane & 3u) << 2u;
+    u32 a0 = __shfl_sync(0xFFFFFFFFu, s, g) + off;
+    u32 a1 = __shfl_sync(0xFFFFFFFFu, s, g + 8u) + off;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[0]) : "r"(a0));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[1]) : "r"(a1));
+#endif
+}
+
+TESSERA_FN void ldmatrix_x4(u32 d[4], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, off = (lane & 3u) << 2u;
+    u32 a0 = __shfl_sync(0xFFFFFFFFu, s, g) + off;
+    u32 a1 = __shfl_sync(0xFFFFFFFFu, s, g + 8u) + off;
+    u32 a2 = __shfl_sync(0xFFFFFFFFu, s, g + 16u) + off;
+    u32 a3 = __shfl_sync(0xFFFFFFFFu, s, g + 24u) + off;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[0]) : "r"(a0));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[1]) : "r"(a1));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[2]) : "r"(a2));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[3]) : "r"(a3));
+#endif
+}
+
+TESSERA_FN void ldmatrix_x2_trans(u32 d[2], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, c2 = (lane & 3u) << 1u, off = g << 1u;
+    auto rd = [&](u32 base) -> u32 {
+        u32 p0 = __shfl_sync(0xFFFFFFFFu, s, base + c2) + off;
+        u32 p1 = __shfl_sync(0xFFFFFFFFu, s, base + c2 + 1u) + off;
+        u16 lo, hi;
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(lo) : "r"(p0));
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(hi) : "r"(p1));
+        return u32(lo) | (u32(hi) << 16u);
+    };
+    d[0] = rd(0u);
+    d[1] = rd(8u);
+#endif
+}
+
+TESSERA_FN void ldmatrix_x4_trans(u32 d[4], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, c2 = (lane & 3u) << 1u, off = g << 1u;
+    auto rd = [&](u32 base) -> u32 {
+        u32 p0 = __shfl_sync(0xFFFFFFFFu, s, base + c2) + off;
+        u32 p1 = __shfl_sync(0xFFFFFFFFu, s, base + c2 + 1u) + off;
+        u16 lo, hi;
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(lo) : "r"(p0));
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(hi) : "r"(p1));
+        return u32(lo) | (u32(hi) << 16u);
+    };
+    d[0] = rd(0u);
+    d[1] = rd(8u);
+    d[2] = rd(16u);
+    d[3] = rd(24u);
 #endif
 }
 

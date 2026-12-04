@@ -94,6 +94,36 @@ TESSERA_FN float e4m3_to_f32(u32 byte) {
     return e4m3x2_to_f32x2(byte & 0xFFu).x;
 }
 
+// Decodes 8 packed E2M1 nibbles into two float4 vectors.
+TESSERA_FN void e2m1x8_to_f32(u32 q, float4& lo, float4& hi) {
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    u32 h0, h1, h2, h3;
+    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(q));
+    lo = make_float4(f16_to_f32(h0 & 0xFFFFu), f16_to_f32(h0 >> 16u),
+                     f16_to_f32(h1 & 0xFFFFu), f16_to_f32(h1 >> 16u));
+    hi = make_float4(f16_to_f32(h2 & 0xFFFFu), f16_to_f32(h2 >> 16u),
+                     f16_to_f32(h3 & 0xFFFFu), f16_to_f32(h3 >> 16u));
+#else
+    u32 h04 = ((q & 0x00080008u) << 12u) | ((q & 0x00070007u) << 9u);
+    u32 q1 = q >> 4u, q2 = q >> 8u, q3 = q >> 12u;
+    u32 h15 = ((q1 & 0x00080008u) << 12u) | ((q1 & 0x00070007u) << 9u);
+    u32 h26 = ((q2 & 0x00080008u) << 12u) | ((q2 & 0x00070007u) << 9u);
+    u32 h37 = ((q3 & 0x00080008u) << 12u) | ((q3 & 0x00070007u) << 9u);
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(0x74007400u));
+    lo = make_float4(f16_to_f32(h04 & 0xFFFFu), f16_to_f32(h15 & 0xFFFFu),
+                     f16_to_f32(h26 & 0xFFFFu), f16_to_f32(h37 & 0xFFFFu));
+    hi = make_float4(f16_to_f32(h04 >> 16u), f16_to_f32(h15 >> 16u),
+                     f16_to_f32(h26 >> 16u), f16_to_f32(h37 >> 16u));
+#endif
+}
+
 TESSERA_FN u16 f32_to_bf16(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u16 out;

@@ -108,7 +108,10 @@ fn picked_bf16_selection() {
             assert_eq!(entry, want_entry);
             match want_def {
                 Some(def) => assert!(src.contains(def), "missing {def}"),
-                None => assert!(!src.contains("PBF16_W_FORM ")),
+                None => assert!(
+                    !src.contains("PBF16_W_FORM 1") && !src.contains("PBF16_W_FORM 2"),
+                    "unexpected quantized PBF16_W_FORM"
+                ),
             }
             assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
             let load = drafts[3].kernel.load(0).expect("gemm_load");

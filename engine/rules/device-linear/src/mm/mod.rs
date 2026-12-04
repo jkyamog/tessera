@@ -441,7 +441,10 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         Int4 | Int4Split => set(t, 1024, 9.0),
         Int4Wide | Int4WideSplit => set(t, 2048, 9.0),
         Int4Tall | Int4TallSplit => set(t, 16384, 20.5),
-        F32Narrow => (t.loads, t.width, t.float) = ((1 + k.n) as f64, 16.0, (4 * k.n) as f64),
+        F32Narrow => {
+            let cols = if k.m <= 32 { 1 } else { k.n };
+            (t.loads, t.width, t.float) = ((1 + cols) as f64, 16.0, (4 * cols) as f64);
+        }
     }
     Some(load)
 }

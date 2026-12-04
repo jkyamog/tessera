@@ -147,7 +147,7 @@ fn sf_needs(k: &StackedFused) -> Needs {
         (SfKind::Scalar, false) => (0, THREADS),
     };
     Needs {
-        fp16_tile: k.kind != SfKind::Scalar,
+        fp16_tile: true,
         ..needs(Backend::Cuda, group_bytes, group_threads)
     }
 }

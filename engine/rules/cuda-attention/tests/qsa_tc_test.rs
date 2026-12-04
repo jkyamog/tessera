@@ -160,7 +160,10 @@ fn qsa_tc_parity() {
             let pl = lower(&g, 0, &sz, d).unwrap();
             let mut r = open(pl.clone(), &cfg).unwrap();
             for slot in [pl.table, pl.index_table].into_iter().flatten() {
-                let pages: Vec<u8> = (0..slot.len as u32).flat_map(u32::to_le_bytes).collect();
+                let pages: Vec<u8> = (0..slot.len as u32)
+                    .rev()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
                 r.held_mut().upload(slot, &pages).unwrap();
             }
             r.load(0, w.view()).unwrap();

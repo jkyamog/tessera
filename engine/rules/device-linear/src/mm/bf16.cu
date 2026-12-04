@@ -5,10 +5,18 @@
 #if defined(TESSERA_CUDA)
 
 #ifndef MM_BF64_BLK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define MM_BF64_BLK 2
+#else
 #define MM_BF64_BLK 3
 #endif
+#endif
 #ifndef MM_BF64_SK_BLK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define MM_BF64_SK_BLK 2
+#else
 #define MM_BF64_SK_BLK 3
+#endif
 #endif
 #ifndef MM_BF128_BLK
 #define MM_BF128_BLK 2
@@ -17,12 +25,21 @@
 #define MM_BF128X128_BLK 2
 #endif
 
-static __device__ __forceinline__ void bf_ldm4(u32 (&r)[4], const void* p) {
+static __device__ __forceinline__ void bf_cp16(void* dst, const void* src, bool ok) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(static_cast<u32>(__cvta_generic_to_shared(p))));
+    matmul::cp16(dst, src, ok);
 #else
-    (void)p; r[0] = r[1] = r[2] = r[3] = 0u;
+    *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(*reinterpret_cast<const uint4*>(src))
+                                        : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+static __device__ __forceinline__ void bf_cp16_evict(void* dst, const void* src, bool ok, u64 wp) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    matmul::cp16_evict(dst, src, ok, wp);
+#else
+    (void)wp;
+    *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(fg_ld_nc4(src))
+                                        : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
 template <u32 KS> static __device__ __forceinline__ u32 bf_swiz(u32 r, u32 c) {
@@ -37,12 +54,12 @@ static __device__ __forceinline__ void bf_mma_stage(
         u32 b[4][2];
 #pragma unroll
         for (u32 q = 0u; q < 2u; q++) {
-            u32 br = mb + (q << 4u) + lbr, t[4]; bf_ldm4(t, &sx[br][bf_swiz<KS>(br, (k << 1u) | lbh)]);
+            u32 br = mb + (q << 4u) + lbr, t[4]; mma::ldmatrix_x4(t, &sx[br][bf_swiz<KS>(br, (k << 1u) | lbh)]);
             b[q << 1u][0] = t[0]; b[q << 1u][1] = t[1]; b[(q << 1u) + 1u][0] = t[2]; b[(q << 1u) + 1u][1] = t[3];
         }
 #pragma unroll
         for (u32 ni = 0u; ni < NI; ni++) {
-            u32 ar = nb + (ni << 4u) + lar, a[4]; bf_ldm4(a, &sw[ar][bf_swiz<KS>(ar, (k << 1u) | lah)]);
+            u32 ar = nb + (ni << 4u) + lar, a[4]; mma::ldmatrix_x4(a, &sw[ar][bf_swiz<KS>(ar, (k << 1u) | lah)]);
 #pragma unroll
             for (u32 mi = 0u; mi < 4u; mi++) dl_mma_bf16(acc[ni][mi], a, b[mi]);
         }
@@ -70,8 +87,13 @@ template <bool NC> static __device__ __forceinline__ float4 bf_ld4(const float* 
     return *reinterpret_cast<const float4*>(p);
 }
 static __device__ __forceinline__ uint4 bf_pk8(float4 a, float4 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
                       mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+#else
+    return make_uint4(prim::to_fp16x2(a.x, a.y), prim::to_fp16x2(a.z, a.w),
+                      prim::to_fp16x2(b.x, b.y), prim::to_fp16x2(b.z, b.w));
+#endif
 }
 template <bool NC> static __device__ __forceinline__ void bf_ld8(
     const float* x, u32 r, u32 k, u32 kk, bool ok, float4& a, float4& b) {
@@ -177,10 +199,10 @@ static __device__ __forceinline__ void fg_bf16_tile(
         u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
 #pragma unroll
         for (u32 q = 0u; q < (BN >> 5u); q++)
-            matmul::cp16_evict(&sm.k.sw[st][tr + (q << 5u)][tsw], w + u64(n0 + tr + (q << 5u)) * k + kk, w_ok[q] && kok, wp);
+            bf_cp16_evict(&sm.k.sw[st][tr + (q << 5u)][tsw], w + u64(n0 + tr + (q << 5u)) * k + kk, w_ok[q] && kok, wp);
 #if defined(X_BF16)
-        matmul::cp16(&sm.k.sx[st][tr][tsw], x + u64(r0 + tr) * k + kk, x0 && kok);
-        matmul::cp16(&sm.k.sx[st][tr + 32u][tsw], x + u64(r0 + tr + 32u) * k + kk, x1 && kok);
+        bf_cp16(&sm.k.sx[st][tr][tsw], x + u64(r0 + tr) * k + kk, x0 && kok);
+        bf_cp16(&sm.k.sx[st][tr + 32u][tsw], x + u64(r0 + tr + 32u) * k + kk, x1 && kok);
 #endif
         matmul::cp_commit();
     };
@@ -239,17 +261,17 @@ static __device__ __forceinline__ void fg_bf16_128x128(
     auto issue = [&](u32 st, u32 si) {
         u32 off = si << 5u; bool kok = off + (tc << 3u) < k; u64 k64 = u64(k) << 6u;
         const u16 *wpi = wp0 + off, *xpi = xp0 + off;
-        matmul::cp16_evict(&sm.k.sw[st][tr][tsw], wpi, (okm & 1u) && kok, wp);
-        matmul::cp16_evict(&sm.k.sw[st][tr + 64u][tsw], wpi + k64, (okm & 2u) && kok, wp);
-        matmul::cp16(&sm.k.sx[st][tr][tsw], xpi, (okm & 4u) && kok);
-        matmul::cp16(&sm.k.sx[st][tr + 64u][tsw], xpi + k64, (okm & 8u) && kok);
+        bf_cp16_evict(&sm.k.sw[st][tr][tsw], wpi, (okm & 1u) && kok, wp);
+        bf_cp16_evict(&sm.k.sw[st][tr + 64u][tsw], wpi + k64, (okm & 2u) && kok, wp);
+        bf_cp16(&sm.k.sx[st][tr][tsw], xpi, (okm & 4u) && kok);
+        bf_cp16(&sm.k.sx[st][tr + 64u][tsw], xpi + k64, (okm & 8u) && kok);
         matmul::cp_commit();
     };
 #else
     auto issue = [&](u32 st, u32 si) {
         u32 kk = (si << 5u) + (tc << 3u); bool kok = kk < k;
-        matmul::cp16_evict(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, (okm & 1u) && kok, wp);
-        matmul::cp16_evict(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, (okm & 2u) && kok, wp);
+        bf_cp16_evict(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, (okm & 1u) && kok, wp);
+        bf_cp16_evict(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, (okm & 2u) && kok, wp);
         matmul::cp_commit();
     };
 #endif

@@ -88,14 +88,7 @@ TESSERA_FN void qd_store_y2(void* base, u64 off, float a, float b) {
 }
 
 TESSERA_FN void qd_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
-    mma::mma_m16n8k16(d, a, b);
-#endif
+    mma::mma_staged_m16n8k16(d, a, b);
 }
 
 template <bool TRANS>

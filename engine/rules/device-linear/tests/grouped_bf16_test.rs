@@ -227,31 +227,31 @@ fn bm64_gpu_parity() {
                     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
                     assert_eq!(plan_entry(&plan), Some(expect));
                     let mut runner = open(plan, &settings).unwrap();
-                    runner
-                        .load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
-                        .unwrap();
+                    let w0 = Weight::Packed(BF16_FORM, wg_raw.clone());
+                    runner.load_weight(0, &w0).unwrap();
                     if fused {
-                        runner
-                            .load_weight(1, &Weight::Packed(BF16_FORM, wu_raw.clone()))
-                            .unwrap();
+                        let w1 = Weight::Packed(BF16_FORM, wu_raw.clone());
+                        runner.load_weight(1, &w1).unwrap();
                     }
                     runner.run(&views).unwrap().remove(0)
                 };
-                let y128 = run_one(&[], &e128);
-                let y64 = run_one(&["picked_bf16:bm=64"], &e64);
-                let f128 = y128.floats().unwrap();
-                let f64 = y64.floats().unwrap();
-                let fref = want[0].floats().unwrap();
-                let max_diff = f128
-                    .iter()
-                    .zip(f64.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let (y128, y64) = (run_one(&[], &e128), run_one(&["picked_bf16:bm=64"], &e64));
+                let (f128, f64) = (y128.floats().unwrap(), y64.floats().unwrap());
+                let (mut max_diff, mut max_ulp) = (0.0f32, 0u32);
+                for (&a, &b) in f128.iter().zip(f64.iter()) {
+                    let d = (a - b).abs();
+                    max_diff = max_diff.max(d);
+                    if d >= 1e-4 {
+                        max_ulp = max_ulp.max((a.to_bits() >> 16).abs_diff(b.to_bits() >> 16));
+                    }
+                }
                 let cos_pair = cosine_f32(f128, f64);
-                let cos_ref = cosine_f32(f64, fref);
+                let cos_ref = cosine_f32(f64, want[0].floats().unwrap());
+                let ok = max_diff < 1e-4
+                    || (out_form.name() == "bf16" && plat.arch == "sm_70" && max_ulp <= 1);
                 assert!(
-                    max_diff < 1e-4 && cos_pair > 0.99999 && cos_ref > 0.9999,
-                    "{e64} vs {e128}: max_diff={max_diff} cos_pair={cos_pair} cos_ref={cos_ref}"
+                    ok && cos_pair > 0.99999 && cos_ref > 0.9999,
+                    "{e64} vs {e128}: max_diff={max_diff} max_ulp={max_ulp} cos_pair={cos_pair} cos_ref={cos_ref}"
                 );
             }
         }

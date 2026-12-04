@@ -161,6 +161,12 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#define TESSERA_SM70_U1 _Pragma("unroll 1")
+#else
+#define TESSERA_SM70_U1 _Pragma("unroll")
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 TESSERA_FN u32 sm70_qp_r(u32 lane) { return (lane & 3u) | ((lane & 16u) >> 2u); }
 TESSERA_FN u32 sm70_qp_id(u32 lane) { return (lane >> 2u) & 3u; }
 
@@ -198,19 +204,24 @@ TESSERA_FN void sm70_mma_qp(float d[8], u32 a0, u32 a1, u32 b0, u32 b1) {
         : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
 
-TESSERA_FN void sm70_reduce_qp(const float v[8], float& o0, float& o1, u32 lane) {
+static __device__ __noinline__ float2 sm70_red_val(
+    float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, u32 lane) {
     constexpr u32 FULL = 0xFFFFFFFFu;
     u32 qp = sm70_qp_id(lane), hi4 = qp & 1u, hi8 = qp >> 1u;
     u32 rg = lane >> 2u, cg = lane & 3u;
     u32 src_d = ((rg & 4u) << 2u) | ((rg & 2u) << 2u) | ((cg & 2u) << 1u) | ((cg & 1u) << 1u) | (rg & 1u);
-    float p0 = (hi4 ? v[4] : v[0]) + __shfl_xor_sync(FULL, hi4 ? v[0] : v[4], 4);
-    float p1 = (hi4 ? v[5] : v[1]) + __shfl_xor_sync(FULL, hi4 ? v[1] : v[5], 4);
-    float p2 = (hi4 ? v[6] : v[2]) + __shfl_xor_sync(FULL, hi4 ? v[2] : v[6], 4);
-    float p3 = (hi4 ? v[7] : v[3]) + __shfl_xor_sync(FULL, hi4 ? v[3] : v[7], 4);
+    float p0 = (hi4 ? v4 : v0) + __shfl_xor_sync(FULL, hi4 ? v0 : v4, 4);
+    float p1 = (hi4 ? v5 : v1) + __shfl_xor_sync(FULL, hi4 ? v1 : v5, 4);
+    float p2 = (hi4 ? v6 : v2) + __shfl_xor_sync(FULL, hi4 ? v2 : v6, 4);
+    float p3 = (hi4 ? v7 : v3) + __shfl_xor_sync(FULL, hi4 ? v3 : v7, 4);
     float q0 = (hi8 ? p2 : p0) + __shfl_xor_sync(FULL, hi8 ? p0 : p2, 8);
     float q1 = (hi8 ? p3 : p1) + __shfl_xor_sync(FULL, hi8 ? p1 : p3, 8);
-    o0 = __shfl_sync(FULL, q0, src_d);
-    o1 = __shfl_sync(FULL, q1, src_d);
+    return make_float2(__shfl_sync(FULL, q0, src_d), __shfl_sync(FULL, q1, src_d));
+}
+
+TESSERA_FN void sm70_reduce_qp(const float v[8], float& o0, float& o1, u32 lane) {
+    float2 r = sm70_red_val(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], lane);
+    o0 = r.x; o1 = r.y;
 }
 
 // Deferred Volta quadpair accumulator for m16n8k16 chains.
@@ -379,6 +390,14 @@ TESSERA_FN void sm70_btab_mma(
     }
 }
 
+static __device__ __noinline__ float4 sm70_mma_one(
+    u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    u32 lane = threadIdx.x & 31u, qa[4] = {a0, a1, a2, a3}, qb[2] = {b0, b1};
+    Sm70Acc acc; acc.zero(); acc.mma_qp(qa, qb);
+    float r[4]; acc.flush_store(r, lane);
+    return make_float4(r[0], r[1], r[2], r[3]);
+}
+
 template <u32 NT>
 TESSERA_FN void sm70_btab_mma(
     const u32 fa[4], const u32* xb, u32 xts, u32 u_off, u32 lane, float (*acc)[4]) {
@@ -388,10 +407,8 @@ TESSERA_FN void sm70_btab_mma(
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 qb[2];
         sm70_btab_b(xb, ti * xts + u_off, lane, qb);
-        Sm70Acc t;
-        t.zero();
-        t.mma_qp(qa, qb);
-        t.flush_add(acc[ti], lane);
+        float4 r = sm70_mma_one(qa[0], qa[1], qa[2], qa[3], qb[0], qb[1]);
+        acc[ti][0] += r.x; acc[ti][1] += r.y; acc[ti][2] += r.z; acc[ti][3] += r.w;
     }
 }
 
@@ -402,12 +419,7 @@ static __device__ __noinline__ float4 mma_m16n8k16_sm70(
     u32 a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1}, qa[4], qb[2];
     sm70_prep_b(b, qb, lane);
     sm70_prep_a(a, qa, lane);
-    Sm70Acc acc;
-    acc.zero();
-    acc.mma_qp(qa, qb);
-    float r[4];
-    acc.flush_store(r, lane);
-    return make_float4(r[0], r[1], r[2], r[3]);
+    return sm70_mma_one(qa[0], qa[1], qa[2], qa[3], qb[0], qb[1]);
 }
 #endif
 

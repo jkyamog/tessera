@@ -223,6 +223,18 @@ TESSERA_FN void mma_bf16_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 #endif
 }
 
+// Staged m16n8k16 MMA: BF16 on sm_80+, FP16 on sm_70/sm_75.
+TESSERA_FN void mma_staged_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    mma_m16n8k16(d, a, b);
+#endif
+}
+
 TESSERA_FN void ldmatrix_x2(u32 d[2], const void* smem) {
     u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750

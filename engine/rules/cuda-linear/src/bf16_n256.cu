@@ -75,14 +75,7 @@ TESSERA_FN void cbf_ld8_cs(const float* __restrict__ x, u32 row, u32 k, u32 kk, 
 }
 #endif
 TESSERA_FN void cbf_cp16(void* dst, const void* src, bool pred) {
-#if __CUDA_ARCH__ >= 800
-    matmul::cp16(dst, src, pred);
-#else
-    uint4 v = pred ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(dst) = make_uint4(
-        mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
-        mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
-#endif
+    matmul::cp16_bf16(dst, src, pred);
 }
 TESSERA_FN void cbf_issue(
     cbf_smem& sm, u32 st, u32 si, const mma::x_t* __restrict__ xp,

@@ -50,15 +50,30 @@ fn gqa256_selection_and_splitk() {
         "expected fast_gqa256_attend on whole listed, got {names_whole:?}"
     );
 
-    let dev75 = cuda_dev("sm_75");
-    let plan75 = lower(&g_pf, 0, &[(Seqs, 1), (Context, 256), (Rows, 64)], &dev75).unwrap();
+    let dev61 = cuda_dev("sm_61");
+    let plan61 = lower(&g_pf, 0, &[(Seqs, 1), (Context, 256), (Rows, 64)], &dev61).unwrap();
     assert!(
-        plan75
+        plan61
             .steps
             .iter()
             .all(|s| s.kernel.name() != "fast_gqa256_attend"),
-        "sm_75 without bf16_tile should not pick fast_gqa256_attend"
+        "sm_61 without fp16_tile should not pick fast_gqa256_attend"
     );
+    for arch in ["sm_70", "sm_75"] {
+        let p = lower(
+            &g_pf,
+            0,
+            &[(Seqs, 1), (Context, 256), (Rows, 64)],
+            &cuda_dev(arch),
+        )
+        .unwrap();
+        assert!(
+            p.steps
+                .iter()
+                .any(|s| s.kernel.name() == "fast_gqa256_attend"),
+            "{arch}"
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -235,7 +235,10 @@ fn bm64_gpu_parity() {
                     }
                     runner.run(&views).unwrap().remove(0)
                 };
-                let (y128, y64) = (run_one(&[], &e128), run_one(&["picked_bf16:bm=64"], &e64));
+                let (y128, y64) = (
+                    run_one(&["picked_bf16:bm=128"], &e128),
+                    run_one(&["picked_bf16:bm=64"], &e64),
+                );
                 let (f128, f64) = (y128.floats().unwrap(), y64.floats().unwrap());
                 let (mut max_diff, mut max_ulp) = (0.0f32, 0u32);
                 for (&a, &b) in f128.iter().zip(f64.iter()) {

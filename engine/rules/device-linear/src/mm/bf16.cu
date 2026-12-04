@@ -25,20 +25,13 @@
 #endif
 
 static __device__ __forceinline__ void bf_cp16(void* dst, const void* src, bool ok) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    matmul::cp16(dst, src, ok);
-#else
-    *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(*reinterpret_cast<const uint4*>(src))
-                                        : make_uint4(0u, 0u, 0u, 0u);
-#endif
+    matmul::cp16_bf16(dst, src, ok);
 }
 static __device__ __forceinline__ void bf_cp16_evict(void* dst, const void* src, bool ok, u64 wp) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     matmul::cp16_evict(dst, src, ok, wp);
 #else
-    (void)wp;
-    *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(fg_ld_nc4(src))
-                                        : make_uint4(0u, 0u, 0u, 0u);
+    (void)wp; *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(fg_ld_nc4(src)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
 template <u32 KS> static __device__ __forceinline__ u32 bf_swiz(u32 r, u32 c) {
@@ -91,11 +84,9 @@ template <bool NC> static __device__ __forceinline__ float4 bf_ld4(const float* 
 }
 static __device__ __forceinline__ uint4 bf_pk8(float4 a, float4 b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    return make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
-                      mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+    return make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w), mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
 #else
-    return make_uint4(prim::to_fp16x2(a.x, a.y), prim::to_fp16x2(a.z, a.w),
-                      prim::to_fp16x2(b.x, b.y), prim::to_fp16x2(b.z, b.w));
+    return make_uint4(prim::to_fp16x2(a.x, a.y), prim::to_fp16x2(a.z, a.w), prim::to_fp16x2(b.x, b.y), prim::to_fp16x2(b.z, b.w));
 #endif
 }
 template <bool NC> static __device__ __forceinline__ void bf_ld8(
@@ -196,15 +187,16 @@ static __device__ __forceinline__ void fg_bf16_tile(
     u32 steps = (k + 63u) >> 6u, sp = SPLIT ? ((steps + ks - 1u) / ks) : steps;
     u32 s0 = SPLIT ? (p * sp) : 0u, s1 = SPLIT ? min(steps, s0 + sp) : steps;
     u32 tr = tid >> 3u, tc = tid & 7u, tsw = bf_swiz<32u>(tr, tc);
+    float acc[NI][4][4] = {};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(X_BF16)
+    mma::sm70_bf_tile<BN, true>(x, w, sm.k.sw, sm.k.sx, n0, r0, m, n, k, s0, s1, tr, tc, tsw, m_base, n_base, lane, acc);
+#else
+    mma::sm70_bf_tile<BN, false>(x, w, sm.k.sw, sm.k.sx, n0, r0, m, n, k, s0, s1, tr, tc, tsw, m_base, n_base, lane, acc);
+#endif
+#else
     bool w_ok[4] = {n0 + tr < n, n0 + tr + 32u < n, BN == 128u && n0 + tr + 64u < n, BN == 128u && n0 + tr + 96u < n};
     bool x0 = r0 + tr < m, x1 = r0 + tr + 32u < m; u64 wp = matmul::evict_pol();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    mma::Sm70Acc acc_q[NI][4]; mma::sm70_zero<NI * 4u>(&acc_q[0][0]);
-#define BF_ACC acc_q
-#else
-    float acc[NI][4][4] = {};
-#define BF_ACC acc
-#endif
     auto issue = [&](u32 st, u32 si) {
         u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
 #pragma unroll
@@ -227,15 +219,12 @@ static __device__ __forceinline__ void fg_bf16_tile(
         if (hn) { issue(nxt, s + 1u); matmul::cp_wait1(); } else { matmul::cp_wait0(); }
         prim::block_sync();
 #if !defined(X_BF16)
-        bf_mma_step<false, 4u, NI, 32u, 32u>(sm.k.sx[st], sm.k.sx[nxt], sm.k.sw[st], x, r0, k, ((s + 1u) << 6u) + (tc << 3u), tr, tsw, tsw, x0, x1, hn, m_base, n_base, lane, BF_ACC);
+        bf_mma_step<false, 4u, NI, 32u, 32u>(sm.k.sx[st], sm.k.sx[nxt], sm.k.sw[st], x, r0, k, ((s + 1u) << 6u) + (tc << 3u), tr, tsw, tsw, x0, x1, hn, m_base, n_base, lane, acc);
 #else
-        bf_mma_stage<4u, NI, 32u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, BF_ACC);
+        bf_mma_stage<4u, NI, 32u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
 #endif
         if (hn) prim::block_sync();
     }
-#undef BF_ACC
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    float acc[NI][4][4]; mma::sm70_flush<NI * 4u>(&acc_q[0][0], &acc[0][0], lane);
 #endif
     prim::block_sync(); bf_stage_out<NI, BN + 4u>(sm.out, acc, m_base, n_base, lane); prim::block_sync();
     bf_drain_out<(BN == 128u) ? 5u : 4u, BN + 4u, SPLIT>(sm.out, other, bias_p, out, r0, n0, m, n, mode, p, tid);

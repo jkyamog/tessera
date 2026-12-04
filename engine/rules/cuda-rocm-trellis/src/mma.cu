@@ -8,8 +8,13 @@ using namespace tessera;
 #define DTR_EPI 0u
 #endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define DTR_T1_DEF 2
+#else
+#define DTR_T1_DEF 4
+#endif
 #ifndef DTR_T1_BLK
-#define DTR_T1_BLK 4
+#define DTR_T1_BLK DTR_T1_DEF
 #endif
 #ifndef DTR_T2_BLK
 #define DTR_T2_BLK 2
@@ -30,7 +35,7 @@ using namespace tessera;
 #define PTR_CHUNK 4u
 #endif
 #ifndef PTR_K3_MIN_BLOCKS
-#define PTR_K3_MIN_BLOCKS 4
+#define PTR_K3_MIN_BLOCKS DTR_T1_DEF
 #endif
 #ifndef PTR_GEN_MIN_BLOCKS
 #define PTR_GEN_MIN_BLOCKS 2
@@ -189,8 +194,13 @@ static __device__ __forceinline__ void mma_tile(
     u32 nw[8];
     trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    trellis::Sm70Acc acc_q[NT]; trellis::sm70_zero<NT>(acc_q); auto& dst_acc = acc_q;
+#else
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+    auto& dst_acc = acc;
+#endif
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
@@ -199,15 +209,16 @@ static __device__ __forceinline__ void mma_tile(
             u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
             float sc[4];
             if constexpr (TURNED) trellis::load4(su + col, sc);
-            for (u32 r = r_base; r < nr; r += wpb) {
+            for (u32 r = r_base; r < nr; r += wpb)
                 stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc,
                                   sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
-            }
         }
-        trellis::blk_stream_k2<K2, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw,
-                                                   sm.k.wtiles, sm.k.btab + (lane << 1u),
-                                                   nb * 512u, acc);
+        trellis::blk_stream_k2<K2, BOOK, NT, true>(
+            gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    trellis::sm70_flush<NT>(acc_q, acc, lane);
+#endif
     trellis::scale_acc<BOOK, NT>(acc);
 }
 
@@ -400,7 +411,12 @@ static __device__ __forceinline__ void ptr_accum(
     u32 nw[8];
     trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    trellis::Sm70Acc acc_q[1]; trellis::sm70_zero<1u>(acc_q); auto& dst_acc = acc_q;
+#else
     acc[0][0] = 0.0f; acc[0][1] = 0.0f; acc[0][2] = 0.0f; acc[0][3] = 0.0f;
+    auto& dst_acc = acc;
+#endif
     const trellis::x_t* xr = x + u64(r / repeat) * k;
     const float* sur = TURNED ? (su + u64(raw) * k) : nullptr;
     for (u32 c0 = ib0; c0 < ib1; c0 += CHUNK) {
@@ -412,10 +428,12 @@ static __device__ __forceinline__ void ptr_accum(
             if constexpr (TURNED) trellis::load4(sur + col, sc);
             stage_row<TURNED>(xr + col, sc, sm.k.btab + j * 512u, 0u, lane);
         }
-        trellis::blk_stream_k2<K2, BOOK, 1u, EVICT>(gb, sG, c0, nb, ib1, tid, j, aligned, wm, nw,
-                                                    sm.k.wtiles, sm.k.btab + (lane << 1u),
-                                                    nb * 512u, acc);
+        trellis::blk_stream_k2<K2, BOOK, 1u, EVICT>(
+            gb, sG, c0, nb, ib1, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    trellis::sm70_flush<1u>(acc_q, acc, lane);
+#endif
     trellis::scale_acc<BOOK, 1u>(acc);
 }
 
@@ -424,9 +442,7 @@ static __device__ __forceinline__ void ptr_body(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, const float* sv,
     const trellis::o_t* extra, trellis::y_t* out, u32 n, u32 k, u32 repeat, u32 post, float cap,
     u32 raw, u32 ob, u32 r, ptr_smem& sm) {
-    u32 tid = threadIdx.x;
-    u32 lane = tid & 31u;
-    u32 j = tid >> 5u;
+    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     float acc[1][4];
     ptr_accum<K2, BOOK, TURNED>(x, w, mat, su, n, k, repeat, raw, ob, r, 0u, k >> 7u, sm, acc);
     trellis::picked_epilogue<TURNED>(

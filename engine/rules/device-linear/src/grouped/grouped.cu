@@ -1,5 +1,5 @@
 #include <tessera/1/core>
-#include <tessera/1/mma>
+#include <tessera/1/matmul>
 
 using namespace tessera;
 
@@ -12,7 +12,11 @@ using namespace tessera;
 #define PBF16_SCATTER_THREADS 32
 #endif
 #ifndef PBF16_MIN_BLOCKS
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define PBF16_MIN_BLOCKS 1
+#else
 #define PBF16_MIN_BLOCKS 2
+#endif
 #endif
 #ifndef PBF16_HIST_MIN_BLOCKS
 #define PBF16_HIST_MIN_BLOCKS 2
@@ -55,42 +59,30 @@ static __device__ __forceinline__ void calib_mma(float d[4], const u32 a[4], con
 }
 
 static __device__ __forceinline__ void calib_decode_triu_raw(u32 tidx, u32 blocks, u32& br, u32& bc) {
-    u64 b2 = 2ull * blocks + 1ull;
-    u64 disc = b2 * b2 - 8ull * tidx;
+    u64 b2 = 2ull * blocks + 1ull, disc = b2 * b2 - 8ull * tidx;
     u64 root = static_cast<u64>(sqrt(static_cast<double>(disc)));
     while ((root + 1ull) * (root + 1ull) <= disc) root++;
     while (root * root > disc) root--;
     br = static_cast<u32>((b2 - root) >> 1);
     u64 start = (static_cast<u64>(br) * (2ull * blocks + 1ull - br)) >> 1;
-    while (start > tidx) {
-        br--;
-        start = (static_cast<u64>(br) * (2ull * blocks + 1ull - br)) >> 1;
-    }
+    while (start > tidx) { br--; start = (static_cast<u64>(br) * (2ull * blocks + 1ull - br)) >> 1; }
     bc = br + static_cast<u32>(tidx - start);
 }
 
 static __device__ __forceinline__ u32 calib_decode_triu(u32 tidx, u32 blocks, u32& br, u32& bc) {
     if ((blocks & 7u) == 0u) {
-        u32 g_cnt = blocks >> 3;
-        u32 rem = tidx;
-        u32 sr = 0u;
+        u32 g_cnt = blocks >> 3, rem = tidx, sr = 0u;
         while (sr + 1u < g_cnt) {
             u32 row_tiles = 36u + 64u * (g_cnt - 1u - sr);
             if (rem < row_tiles) break;
-            rem -= row_tiles;
-            sr++;
+            rem -= row_tiles; sr++;
         }
         if (rem < 36u) {
-            u32 lr, lc;
-            calib_decode_triu_raw(rem, 8u, lr, lc);
-            br = (sr << 3) + lr;
-            bc = (sr << 3) + lc;
+            u32 lr, lc; calib_decode_triu_raw(rem, 8u, lr, lc);
+            br = (sr << 3) + lr; bc = (sr << 3) + lc;
         } else {
-            rem -= 36u;
-            u32 sc = sr + 1u + (rem >> 6);
-            u32 loc = rem & 63u;
-            br = (sr << 3) + (loc >> 3);
-            bc = (sc << 3) + (loc & 7u);
+            rem -= 36u; u32 sc = sr + 1u + (rem >> 6), loc = rem & 63u;
+            br = (sr << 3) + (loc >> 3); bc = (sc << 3) + (loc & 7u);
         }
         return static_cast<u32>((u64(br) * (2ull * blocks + 1ull - br)) >> 1) + (bc - br);
     }
@@ -186,51 +178,16 @@ static __device__ __forceinline__ uint4 calib_bf16_u4_to_tile(uint4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return v;
 #else
-    return make_uint4(
-        mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
-        mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
+    return make_uint4(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y), mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
 #endif
 }
-
-static __device__ __forceinline__ void calib_cp_async16(void* dst, const void* src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(src) : "memory");
-#else
-    *reinterpret_cast<uint4*>(dst) = calib_bf16_u4_to_tile(*reinterpret_cast<const uint4*>(src));
-#endif
-}
-
-static __device__ __forceinline__ void calib_cp_raw16(void* dst, const void* src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(src) : "memory");
-#else
-    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
-#endif
-}
-
 static __device__ __forceinline__ void calib_cp_raw16_partial(void* dst, const void* src, u32 n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 addr = static_cast<u32>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(addr), "l"(src), "r"(n) : "memory");
 #else
-    u8* d = static_cast<u8*>(dst);
-    const u8* s = static_cast<const u8*>(src);
+    u8* d = static_cast<u8*>(dst); const u8* s = static_cast<const u8*>(src);
     for (u32 i = 0u; i < 16u; i++) d[i] = i < n ? s[i] : 0u;
-#endif
-}
-
-static __device__ __forceinline__ void calib_cp_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
-}
-
-template <int N>
-static __device__ __forceinline__ void calib_cp_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 #endif
 }
 
@@ -244,15 +201,10 @@ static __device__ __forceinline__ void syrk_fill_rows(
     const u32* perm, u32 start, u32 n_tok, u32 t0, u32 repeat, u32 shift, u32 dst_rows[CALIB_BK]) {
     u32 tid = threadIdx.x;
     if (tid < CALIB_BK) {
-        u32 t = t0 + tid;
-        u32 r = 0xFFFFFFFFu;
+        u32 t = t0 + tid, r = 0xFFFFFFFFu;
         if (t < n_tok) {
-            if (perm == nullptr) {
-                r = t;
-            } else {
-                u32 p = perm[start + t];
-                r = shift < 32u ? (p >> shift) : (p / repeat);
-            }
+            if (perm == nullptr) r = t;
+            else { u32 p = perm[start + t]; r = shift < 32u ? (p >> shift) : (p / repeat); }
         }
         dst_rows[tid] = r;
     }
@@ -270,7 +222,7 @@ static __device__ __forceinline__ void calib_load8_bf16(
                 calib_pack2(f0.x, f0.y), calib_pack2(f0.z, f0.w),
                 calib_pack2(f1.x, f1.y), calib_pack2(f1.z, f1.w));
         } else if constexpr (ASYNC) {
-            calib_cp_async16(dp, static_cast<const u16*>(x_ptr) + off);
+            matmul::cp16_bf16(dp, static_cast<const u16*>(x_ptr) + off, true);
         } else {
             *reinterpret_cast<uint4*>(dp) =
                 calib_bf16_u4_to_tile(*reinterpret_cast<const uint4*>(static_cast<const u16*>(x_ptr) + off));
@@ -326,9 +278,9 @@ static __device__ __forceinline__ void syrk_body(
     prim::block_sync();
     syrk_load_panel<X_F32>(x_ptr, sm.rows[0], row0, dim, sm.a[0]);
     if (!diag) syrk_load_panel<X_F32>(x_ptr, sm.rows[0], col0, dim, sm.b[0]);
-    if constexpr (!X_F32) calib_cp_commit();
+    if constexpr (!X_F32) matmul::cp_commit();
     if (CALIB_BK < n_tok) syrk_fill_rows(perm, start, n_tok, CALIB_BK, repeat, shift, sm.rows[1]);
-    if constexpr (!X_F32) calib_cp_wait<0>();
+    if constexpr (!X_F32) matmul::cp_wait0();
     prim::block_sync();
 
     for (u32 t0 = 0u; t0 < n_tok; t0 += CALIB_BK) {
@@ -337,7 +289,7 @@ static __device__ __forceinline__ void syrk_body(
         if (has_next) {
             syrk_load_panel<X_F32>(x_ptr, sm.rows[next_stage], row0, dim, sm.a[next_stage]);
             if (!diag) syrk_load_panel<X_F32>(x_ptr, sm.rows[next_stage], col0, dim, sm.b[next_stage]);
-            if constexpr (!X_F32) calib_cp_commit();
+            if constexpr (!X_F32) matmul::cp_commit();
         }
         const u16 (*sa)[CALIB_SYRK_STRIDE] = sm.a[stage];
         const u16 (*sb)[CALIB_SYRK_STRIDE] = diag ? sm.a[stage] : sm.b[stage];
@@ -363,7 +315,7 @@ static __device__ __forceinline__ void syrk_body(
             syrk_fill_rows(perm, start, n_tok, t0 + 2u * CALIB_BK, repeat, shift, sm.rows[stage]);
         }
         if (has_next) {
-            if constexpr (!X_F32) calib_cp_wait<0>();
+            if constexpr (!X_F32) matmul::cp_wait0();
             prim::block_sync();
         }
         stage = next_stage;
@@ -485,7 +437,7 @@ struct pbf16_w_loader {
             if (c < n_ch) {
                 const u8* src = (bp - rem) + (c << 4);
                 if (last_slab && c + 1u == n_ch) calib_cp_raw16_partial(&dst[wr][c << 2], src, tot - (c << 4));
-                else calib_cp_raw16(&dst[wr][c << 2], src);
+                else matmul::cp16(&dst[wr][c << 2], src, true);
             }
         }
     }
@@ -503,24 +455,21 @@ static __device__ __forceinline__ void pbf16_mx8_b_frag_k32(
 }
 #elif PBF16_W_FORM == 2
 static __device__ __forceinline__ void pbf16_nv4_row8(const u8* blk, u32 hi_half, u16* dst) {
-    float sc = mma::e4m3_to_f32(blk[0]);
     const u8* qp = blk + 1u + (hi_half << 2u);
     u32 q = u32(qp[0]) | (u32(qp[1]) << 8u) | (u32(qp[2]) << 16u) | (u32(qp[3]) << 24u);
-    float4 w0, w1;
-    mma::e2m1x8_to_f32(q, w0, w1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    *reinterpret_cast<uint4*>(dst) = mma::e2m1x8_scaled_f16x2(q, blk[0]);
+#else
+    float sc = mma::e4m3_to_f32(blk[0]); float4 w0, w1; mma::e2m1x8_to_f32(q, w0, w1);
     *reinterpret_cast<uint4*>(dst) = make_uint4(
         calib_pack2(w0.x * sc, w0.y * sc), calib_pack2(w0.z * sc, w0.w * sc),
         calib_pack2(w1.x * sc, w1.y * sc), calib_pack2(w1.z * sc, w1.w * sc));
+#endif
 }
-
 static __device__ __forceinline__ void pbf16_load_w(
-    const u8* w0, const u8* w1, u32 k0, u32 k, bool fused,
-    u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
-    u32 r_base = threadIdx.x >> 2;
-    u32 k_sub = (threadIdx.x & 3u) << 3;
-    u64 row_bytes = u64(k >> 4) * 9ull;
-    u64 blk_off = u64((k0 + k_sub) >> 4) * 9ull;
-    u32 hi_half = (k_sub >> 3) & 1u;
+    const u8* w0, const u8* w1, u32 k0, u32 k, bool fused, u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
+    u32 r_base = threadIdx.x >> 2, k_sub = (threadIdx.x & 3u) << 3, hi_half = (k_sub >> 3) & 1u;
+    u64 row_bytes = u64(k >> 4) * 9ull, blk_off = u64((k0 + k_sub) >> 4) * 9ull;
     pbf16_nv4_row8(w0 + u64(r_base) * row_bytes + blk_off, hi_half, &dst[r_base][k_sub]);
     const u8* p1 = fused ? (w1 + u64(r_base) * row_bytes) : (w0 + u64(r_base + 64u) * row_bytes);
     pbf16_nv4_row8(p1 + blk_off, hi_half, &dst[r_base + 64u][k_sub]);
@@ -529,9 +478,9 @@ static __device__ __forceinline__ void pbf16_load_w(
 static __device__ __forceinline__ void pbf16_load_w(
     const u16* w0, const u16* w1, u32 k0, u32 k, bool fused, u16 dst[CALIB_TILE][CALIB_GEMM_STRIDE]) {
     u32 r_base = threadIdx.x >> 2, k_sub = (threadIdx.x & 3u) << 3;
-    calib_cp_async16(&dst[r_base][k_sub], w0 + u64(r_base) * k + k0 + k_sub);
+    matmul::cp16_bf16(&dst[r_base][k_sub], w0 + u64(r_base) * k + k0 + k_sub, true);
     const u16* p1 = fused ? (w1 + u64(r_base) * k) : (w0 + u64(r_base + 64u) * k);
-    calib_cp_async16(&dst[r_base + 64u][k_sub], p1 + k0 + k_sub);
+    matmul::cp16_bf16(&dst[r_base + 64u][k_sub], p1 + k0 + k_sub, true);
 }
 #endif
 
@@ -547,11 +496,8 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     const u32* tile_meta, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat,
     gemm_smem<BM>& sm) {
     if (repeat == 0u) {
-        u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
-        u64 total_v4 = (u64(k) * n) >> (OUT_F32 ? 2u : 3u);
-        if (idx < total_v4) {
-            reinterpret_cast<uint4*>(out_ptr)[idx] = make_uint4(0u, 0u, 0u, 0u);
-        }
+        u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x, total_v4 = (u64(k) * n) >> (OUT_F32 ? 2u : 3u);
+        if (idx < total_v4) reinterpret_cast<uint4*>(out_ptr)[idx] = make_uint4(0u, 0u, 0u, 0u);
         return;
     }
     constexpr u32 MI = BM >> 6;
@@ -586,10 +532,12 @@ static __device__ __forceinline__ void pbf16_grouped_body(
 
     float acc[MI][8][4] = {};
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, wm = warp >> 1, wn = warp & 1u;
-    u32 a_ld_r = lane & 15u, a_ld_c = (lane >> 4) << 3, warp_m0 = m0 + ((wm * MI) << 4);
-    bool warp_active = warp_m0 < n_tok, mi1_active = (MI == 2u) && ((warp_m0 + 16u) < n_tok);
+    u32 warp_m0 = m0 + ((wm * MI) << 4);
+    bool warp_active = warp_m0 < n_tok;
 
 #if PBF16_W_FORM == 1
+    u32 a_ld_r = lane & 15u;
+    bool mi1_active = (MI == 2u) && ((warp_m0 + 16u) < n_tok);
     pbf16_w_loader wld;
     wld.init(wb0, wb1, rb_mx, FUSED);
     u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)
@@ -598,9 +546,9 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     u32 k_blks = k >> 5;
     for (u32 kb = 0u; kb < k_blks; kb += PBF16_MX8_SLAB_BLKS) {
         if (kb > 0u) prim::block_sync();
-        wld.load(kb, k_blks, sm.w_raw); calib_cp_commit();
+        wld.load(kb, k_blks, sm.w_raw); matmul::cp_commit();
         pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, kb << 5, k, sm.a);
-        calib_cp_wait<0>(); prim::block_sync();
+        matmul::cp_wait0(); prim::block_sync();
         u32 n_blk = min(PBF16_MX8_SLAB_BLKS, k_blks - kb), kt_slab = kb & 15u;
         for (u32 sb = 0u; sb < n_blk; sb++) {
             if (sb > 0u) { prim::block_sync(); pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, (kb + sb) << 5, k, sm.a); prim::block_sync(); }
@@ -625,15 +573,25 @@ static __device__ __forceinline__ void pbf16_grouped_body(
         }
     }
 #else
-    u32 b_ld_r = ((lane >> 4) << 3) + (lane & 7u), b_ld_c = ((lane >> 3) & 1u) << 3, stage = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    mma::Sm70Acc acc_q[MI == 1u ? 8u : 1u];
+    if constexpr (MI == 1u) mma::sm70_zero<8u>(acc_q);
+#endif
+    u32 stage = 0u;
     pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, 0u, k, sm.a[0]);
     pbf16_load_w(wb0, wb1, 0u, k, FUSED, sm.b[0]);
-    calib_cp_commit(); calib_cp_wait<0>(); prim::block_sync();
+    matmul::cp_commit(); matmul::cp_wait0(); prim::block_sync();
     for (u32 k0 = 0u; k0 < k; k0 += CALIB_BK) {
         u32 next_stage = stage ^ 1u;
         bool has_next = (k0 + CALIB_BK < k);
-        if (has_next) { pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]); pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]); calib_cp_commit(); }
+        if (has_next) { pbf16_load_x<X_F32, BM>(x_ptr, sm.rows, k0 + CALIB_BK, k, sm.a[next_stage]); pbf16_load_w(wb0, wb1, k0 + CALIB_BK, k, FUSED, sm.b[next_stage]); matmul::cp_commit(); }
         if (warp_active) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            mma::sm70_u16_mma<MI, FUSED, CALIB_GEMM_STRIDE>(sm.a[stage], sm.b[stage], wm, wn, lane, acc_q, acc);
+#else
+            u32 a_ld_r = lane & 15u, a_ld_c = (lane >> 4) << 3;
+            u32 b_ld_r = ((lane >> 4) << 3) + (lane & 7u), b_ld_c = ((lane >> 3) & 1u) << 3;
+            bool mi1_active = (MI == 2u) && ((warp_m0 + 16u) < n_tok);
 #pragma unroll
             for (u32 ks = 0u; ks < 2u; ks++) {
                 u32 kb = ks << 4, a_frag[MI][4];
@@ -649,10 +607,14 @@ static __device__ __forceinline__ void pbf16_grouped_body(
                     for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) { calib_mma(acc[mi][ni], a_frag[mi], b0); calib_mma(acc[mi][ni + 1u], a_frag[mi], b1); }
                 }
             }
+#endif
         }
-        if (has_next) { calib_cp_wait<0>(); prim::block_sync(); }
+        if (has_next) { matmul::cp_wait0(); prim::block_sync(); }
         stage = next_stage;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if (warp_active) { if constexpr (MI == 1u) mma::sm70_flush<8u>(acc_q, acc[0], lane); }
+#endif
 #endif
 
     if (!warp_active) return;
@@ -666,11 +628,8 @@ static __device__ __forceinline__ void pbf16_grouped_body(
 #if PBF16_W_FORM == 2
         a0 *= h0; a1 *= h0; b0 *= h1; b1 *= h1;
 #endif
-        if constexpr (FUSED) {
-            pbf16_store2<OUT_F32>(out_ptr, u64(pick) * n + col, calib_silu(a0) * b0, calib_silu(a1) * b1);
-        } else {
-            pbf16_store2<OUT_F32>(out_ptr, u64(pick) * n + col, a0, a1);
-        }
+        if constexpr (FUSED) pbf16_store2<OUT_F32>(out_ptr, u64(pick) * n + col, calib_silu(a0) * b0, calib_silu(a1) * b1);
+        else pbf16_store2<OUT_F32>(out_ptr, u64(pick) * n + col, a0, a1);
     };
 #pragma unroll
     for (u32 mi = 0u; mi < MI; mi++) {

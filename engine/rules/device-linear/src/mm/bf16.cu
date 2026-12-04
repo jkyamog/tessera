@@ -4,25 +4,24 @@
 
 #if defined(TESSERA_CUDA)
 
-#ifndef MM_BF64_BLK
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-#define MM_BF64_BLK 2
+#define MM_BF_D64 2
+#define MM_BF_D128 1
 #else
-#define MM_BF64_BLK 3
+#define MM_BF_D64 3
+#define MM_BF_D128 2
 #endif
+#ifndef MM_BF64_BLK
+#define MM_BF64_BLK MM_BF_D64
 #endif
 #ifndef MM_BF64_SK_BLK
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-#define MM_BF64_SK_BLK 2
-#else
-#define MM_BF64_SK_BLK 3
-#endif
+#define MM_BF64_SK_BLK MM_BF_D64
 #endif
 #ifndef MM_BF128_BLK
-#define MM_BF128_BLK 2
+#define MM_BF128_BLK MM_BF_D128
 #endif
 #ifndef MM_BF128X128_BLK
-#define MM_BF128X128_BLK 2
+#define MM_BF128X128_BLK MM_BF_D128
 #endif
 
 static __device__ __forceinline__ void bf_cp16(void* dst, const void* src, bool ok) {
@@ -45,9 +44,12 @@ static __device__ __forceinline__ void bf_cp16_evict(void* dst, const void* src,
 template <u32 KS> static __device__ __forceinline__ u32 bf_swiz(u32 r, u32 c) {
     return (c ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
 }
-template <u32 KS_N, u32 NI, u32 KS>
+template <u32 KS_N, u32 NI, u32 KS, typename Acc>
 static __device__ __forceinline__ void bf_mma_stage(
-    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, float acc[NI][4][4]) {
+    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, Acc& acc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    mma::sm70_swiz_mma<KS_N, NI, KS>(sx, sw, mb, nb, lane, acc);
+#else
     u32 lar = lane & 15u, lah = lane >> 4u, lbr = (lah << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
 #pragma unroll
     for (u32 k = 0u; k < KS_N; k++) {
@@ -64,6 +66,7 @@ static __device__ __forceinline__ void bf_mma_stage(
             for (u32 mi = 0u; mi < 4u; mi++) dl_mma_bf16(acc[ni][mi], a, b[mi]);
         }
     }
+#endif
 }
 template <u32 NI, u32 OS>
 static __device__ __forceinline__ void bf_stage_out(
@@ -110,11 +113,11 @@ template <bool NC, u32 HALF, u32 KS> static __device__ __forceinline__ void bf_p
     bf_pk_sm<NC>(&sx[tr][tsw0], x, r0 + tr, k, kk, x0 && ok);
     bf_pk_sm<NC>(&sx[tr + HALF][tsw1], x, r0 + tr + HALF, k, kk, x1 && ok);
 }
-template <bool NC, u32 KS_N, u32 NI, u32 KS, u32 HALF>
+template <bool NC, u32 KS_N, u32 NI, u32 KS, u32 HALF, typename Acc>
 static __device__ __forceinline__ void bf_mma_step(
     u32 (*sx_cur)[KS], u32 (*sx_nxt)[KS], const u32 (*sw_cur)[KS], const float* x,
     u32 r0, u32 k, u32 kn, u32 tr, u32 tsw0, u32 tsw1, bool x0, bool x1, bool hn,
-    u32 m_base, u32 n_base, u32 lane, float acc[NI][4][4]) {
+    u32 m_base, u32 n_base, u32 lane, Acc& acc) {
     float4 v00 = make_float4(0, 0, 0, 0), v01 = v00, v10 = v00, v11 = v00;
     bool ko = hn && kn < k;
     bf_ld8<NC>(x, r0 + tr, k, kn, ko && x0, v00, v01);
@@ -194,7 +197,14 @@ static __device__ __forceinline__ void fg_bf16_tile(
     u32 s0 = SPLIT ? (p * sp) : 0u, s1 = SPLIT ? min(steps, s0 + sp) : steps;
     u32 tr = tid >> 3u, tc = tid & 7u, tsw = bf_swiz<32u>(tr, tc);
     bool w_ok[4] = {n0 + tr < n, n0 + tr + 32u < n, BN == 128u && n0 + tr + 64u < n, BN == 128u && n0 + tr + 96u < n};
-    bool x0 = r0 + tr < m, x1 = r0 + tr + 32u < m; float acc[NI][4][4] = {}; u64 wp = matmul::evict_pol();
+    bool x0 = r0 + tr < m, x1 = r0 + tr + 32u < m; u64 wp = matmul::evict_pol();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    mma::Sm70Acc acc_q[NI][4]; mma::sm70_zero<NI * 4u>(&acc_q[0][0]);
+#define BF_ACC acc_q
+#else
+    float acc[NI][4][4] = {};
+#define BF_ACC acc
+#endif
     auto issue = [&](u32 st, u32 si) {
         u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
 #pragma unroll
@@ -217,12 +227,16 @@ static __device__ __forceinline__ void fg_bf16_tile(
         if (hn) { issue(nxt, s + 1u); matmul::cp_wait1(); } else { matmul::cp_wait0(); }
         prim::block_sync();
 #if !defined(X_BF16)
-        bf_mma_step<false, 4u, NI, 32u, 32u>(sm.k.sx[st], sm.k.sx[nxt], sm.k.sw[st], x, r0, k, ((s + 1u) << 6u) + (tc << 3u), tr, tsw, tsw, x0, x1, hn, m_base, n_base, lane, acc);
+        bf_mma_step<false, 4u, NI, 32u, 32u>(sm.k.sx[st], sm.k.sx[nxt], sm.k.sw[st], x, r0, k, ((s + 1u) << 6u) + (tc << 3u), tr, tsw, tsw, x0, x1, hn, m_base, n_base, lane, BF_ACC);
 #else
-        bf_mma_stage<4u, NI, 32u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
+        bf_mma_stage<4u, NI, 32u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, BF_ACC);
 #endif
         if (hn) prim::block_sync();
     }
+#undef BF_ACC
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    float acc[NI][4][4]; mma::sm70_flush<NI * 4u>(&acc_q[0][0], &acc[0][0], lane);
+#endif
     prim::block_sync(); bf_stage_out<NI, BN + 4u>(sm.out, acc, m_base, n_base, lane); prim::block_sync();
     bf_drain_out<(BN == 128u) ? 5u : 4u, BN + 4u, SPLIT>(sm.out, other, bias_p, out, r0, n0, m, n, mode, p, tid);
 }

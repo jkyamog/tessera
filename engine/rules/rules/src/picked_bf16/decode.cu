@@ -1,4 +1,4 @@
-// Warp-cooperative CUDA BF16 and MXFP8 picked decode kernels.
+// Warp-cooperative CUDA BF16, MXFP8, and NVFP4 picked decode kernels.
 #include <tessera/1/core>
 #include <tessera/1/mma>
 
@@ -23,8 +23,8 @@ using namespace tessera;
 #ifndef PBF16_DEC_G_BF16
 #define PBF16_DEC_G_BF16 0
 #endif
-#ifndef PBF16_DEC_W_MXFP8
-#define PBF16_DEC_W_MXFP8 0
+#ifndef PBF16_DEC_W_FORM
+#define PBF16_DEC_W_FORM 0
 #endif
 #ifndef PBF16_DEC_EVICT
 #define PBF16_DEC_EVICT 0
@@ -154,6 +154,19 @@ TESSERA_FN void pbf16_mx8_step(float& a0, float& a1, const float xv[8],
     __syncwarp();
 }
 
+TESSERA_FN void pbf16_nv4_fma8(float& a0, float& a1, const float xv[8],
+                               const u8* __restrict__ blk, u32 hi_half) {
+    float sc = mma::e4m3_to_f32(blk[0]);
+    const u8* qp = blk + 1u + (hi_half << 2u);
+    u32 q = u32(qp[0]) | (u32(qp[1]) << 8u) | (u32(qp[2]) << 16u) | (u32(qp[3]) << 24u);
+    float4 w0, w1;
+    mma::e2m1x8_to_f32(q, w0, w1);
+    float d0 = fmaf(xv[0], w0.x, fmaf(xv[2], w0.z, fmaf(xv[4], w1.x, xv[6] * w1.z)));
+    float d1 = fmaf(xv[1], w0.y, fmaf(xv[3], w0.w, fmaf(xv[5], w1.y, xv[7] * w1.w)));
+    a0 = fmaf(d0, sc, a0);
+    a1 = fmaf(d1, sc, a1);
+}
+
 template <bool Y_BF16>
 TESSERA_FN void pbf16_store_y(u8* __restrict__ out, u64 off, float v) {
     if constexpr (Y_BF16) {
@@ -163,7 +176,7 @@ TESSERA_FN void pbf16_store_y(u8* __restrict__ out, u64 off, float v) {
     }
 }
 
-template <bool X_BF16, bool W_MXFP8, bool FUSED, u32 RN>
+template <bool X_BF16, u32 W_FORM, bool FUSED, u32 RN>
 TESSERA_FN void pbf16_accum_k(const u8* __restrict__ x, u64 x_row, const u8* __restrict__ w0,
                               const u8* __restrict__ w1, u64 base_row, u32 c0, u32 n, u32 k,
                               u32 lane, u32* sm_w, float g0[RN], float g1[RN], float u0[RN],
@@ -177,7 +190,7 @@ TESSERA_FN void pbf16_accum_k(const u8* __restrict__ x, u64 x_row, const u8* __r
             u1[r] = 0.0f;
         }
     }
-    if constexpr (W_MXFP8) {
+    if constexpr (W_FORM == 1u) {
         u64 pol = pbf16_evict_pol();
         u64 row_bytes = u64(k >> 5u) * 33ull;
         for (u32 i0 = 0u; i0 < k; i0 += 256u) {
@@ -197,6 +210,25 @@ TESSERA_FN void pbf16_accum_k(const u8* __restrict__ x, u64 x_row, const u8* __r
                         pbf16_mx8_step(u0[r], u1[r], xv, w1 + w_off, n_bytes, lane, active, sm_w,
                                        pol);
                     }
+                }
+            }
+        }
+    } else if constexpr (W_FORM == 2u) {
+        (void)sm_w;
+        const u8* b0 = w0 + 4u;
+        const u8* b1 = FUSED ? (w1 + 4u) : w1;
+        u64 row_bytes = u64(k >> 4u) * 9ull;
+        for (u32 i = lane << 3u; i < k; i += 256u) {
+            float xv[8];
+            pbf16_load_x8<X_BF16>(x, x_row + i, xv);
+            u64 blk_off = u64(i >> 4u) * 9ull;
+            u32 k_sub = (i >> 3u) & 1u;
+#pragma unroll
+            for (u32 r = 0u; r < RN; r++) {
+                if (c0 + r < n) {
+                    u64 w_off = (base_row + r) * row_bytes + blk_off;
+                    pbf16_nv4_fma8(g0[r], g1[r], xv, b0 + w_off, k_sub);
+                    if constexpr (FUSED) pbf16_nv4_fma8(u0[r], u1[r], xv, b1 + w_off, k_sub);
                 }
             }
         }
@@ -223,14 +255,14 @@ TESSERA_FN void pbf16_accum_k(const u8* __restrict__ x, u64 x_row, const u8* __r
     }
 }
 
-template <bool X_BF16, bool Y_BF16, bool W_MXFP8, bool FUSED, u32 RN>
+template <bool X_BF16, bool Y_BF16, u32 W_FORM, bool FUSED, u32 RN>
 TESSERA_FN void pbf16_dec_run(const u8* __restrict__ x, const u8* __restrict__ w0,
                               const u8* __restrict__ w1, const u32* __restrict__ ids,
                               u8* __restrict__ out, u32 n, u32 k, u32 count, u32 stride,
                               u32 offset, u32 repeat, u32 first) {
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
-#if PBF16_DEC_W_MXFP8
+#if PBF16_DEC_W_FORM == 1
     __shared__ alignas(16) u32 sm_buf[PBF16_DEC_WARPS][72];
     u32* sm_w = sm_buf[warp];
 #else
@@ -254,15 +286,23 @@ TESSERA_FN void pbf16_dec_run(const u8* __restrict__ x, const u8* __restrict__ w
     u64 base_row = u64(id) * u64(stride) + u64(offset) + u64(c0);
     u64 x_row = u64(repeat == 1u ? row : (row / repeat)) * u64(k);
     float g0[RN], g1[RN], u0[RN], u1[RN];
-    pbf16_accum_k<X_BF16, W_MXFP8, FUSED, RN>(x, x_row, w0, w1, base_row, c0, n, k, lane, sm_w, g0,
-                                              g1, u0, u1);
+    pbf16_accum_k<X_BF16, W_FORM, FUSED, RN>(x, x_row, w0, w1, base_row, c0, n, k, lane, sm_w, g0,
+                                             g1, u0, u1);
+    float h0 = 1.0f;
+    float h1 = 1.0f;
+    if constexpr (W_FORM == 2u) {
+        h0 = *reinterpret_cast<const float*>(w0);
+        if constexpr (FUSED) h1 = *reinterpret_cast<const float*>(w1);
+    }
 #pragma unroll
     for (u32 r = 0u; r < RN; r++) {
         u32 col = c0 + r;
         if (col < n) {
             float gs = pbf16_warp_sum(g0[r] + g1[r]);
+            if constexpr (W_FORM == 2u) gs *= h0;
             if constexpr (FUSED) {
                 float us = pbf16_warp_sum(u0[r] + u1[r]);
+                if constexpr (W_FORM == 2u) us *= h1;
                 if (lane == 0u) {
                     pbf16_store_y<Y_BF16>(out, u64(row) * n + col, pbf16_silu(gs) * us);
                 }
@@ -275,14 +315,14 @@ TESSERA_FN void pbf16_dec_run(const u8* __restrict__ x, const u8* __restrict__ w
     }
 }
 
-template <bool X_BF16, bool Y_BF16, bool G_BF16, bool W_MXFP8, u32 RN>
+template <bool X_BF16, bool Y_BF16, bool G_BF16, u32 W_FORM, u32 RN>
 TESSERA_FN void pbf16_mix_run(const u8* __restrict__ x, const u8* __restrict__ w,
                               const u32* __restrict__ ids, const u8* __restrict__ gates,
                               u8* __restrict__ out, u32 n, u32 k, u32 count, u32 stride,
                               u32 offset, u32 topk, u32 first) {
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
-#if PBF16_DEC_W_MXFP8
+#if PBF16_DEC_W_FORM == 1
     __shared__ alignas(16) u32 sm_buf[PBF16_DEC_WARPS][72];
     u32* sm_w = sm_buf[warp];
 #else
@@ -303,18 +343,21 @@ TESSERA_FN void pbf16_mix_run(const u8* __restrict__ x, const u8* __restrict__ w
         u32 id = raw - first;
         u64 base_row = u64(id) * u64(stride) + u64(offset) + u64(c0);
         float a0[RN], a1[RN];
-        pbf16_accum_k<X_BF16, W_MXFP8, false, RN>(x, u64(row) * u64(k), w, nullptr, base_row, c0, n,
-                                                  k, lane, sm_w, a0, a1, a0, a1);
+        pbf16_accum_k<X_BF16, W_FORM, false, RN>(x, u64(row) * u64(k), w, nullptr, base_row, c0, n,
+                                                 k, lane, sm_w, a0, a1, a0, a1);
 #pragma unroll
         for (u32 r = 0u; r < RN; r++) {
             if (c0 + r < n) sum[r] = fmaf(gate, a0[r] + a1[r], sum[r]);
         }
     }
+    float h0 = 1.0f;
+    if constexpr (W_FORM == 2u) h0 = *reinterpret_cast<const float*>(w);
 #pragma unroll
     for (u32 r = 0u; r < RN; r++) {
         u32 col = c0 + r;
         if (col < n) {
             float total = pbf16_warp_sum(sum[r]);
+            if constexpr (W_FORM == 2u) total *= h0;
             if (lane == 0u) pbf16_store_y<Y_BF16>(out, u64(tok) * n + col, total);
         }
     }
@@ -326,7 +369,7 @@ extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) vo
 cuda_picked_bf16_dec(const u8* __restrict__ x, const u8* __restrict__ w,
                      const u32* __restrict__ ids, u8* __restrict__ out, u32 n, u32 k, u32 count,
                      u32 stride, u32 offset, u32 repeat, u32 first) {
-    pbf16_dec_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_W_MXFP8 != 0, false,
+    pbf16_dec_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_W_FORM, false,
                   PBF16_DEC_RN>(x, w, nullptr, ids, out, n, k, count, stride, offset, repeat,
                                 first);
 }
@@ -335,7 +378,7 @@ extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) vo
 cuda_picked_bf16_gu(const u8* __restrict__ x, const u8* __restrict__ wg,
                     const u8* __restrict__ wu, const u32* __restrict__ ids, u8* __restrict__ out,
                     u32 n, u32 k, u32 count, u32 stride, u32 offset, u32 repeat, u32 first) {
-    pbf16_dec_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_W_MXFP8 != 0, true,
+    pbf16_dec_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_W_FORM, true,
                   PBF16_DEC_RN>(x, wg, wu, ids, out, n, k, count, stride, offset, repeat, first);
 }
 
@@ -345,8 +388,8 @@ cuda_picked_bf16_mix(const u8* __restrict__ x, const u8* __restrict__ w,
                      u8* __restrict__ out, u32 n, u32 k, u32 count, u32 stride, u32 offset,
                      u32 topk, u32 first) {
     pbf16_mix_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_G_BF16 != 0,
-                  PBF16_DEC_W_MXFP8 != 0, PBF16_DEC_RN>(x, w, ids, gates, out, n, k, count, stride,
-                                                        offset, topk, first);
+                  PBF16_DEC_W_FORM, PBF16_DEC_RN>(x, w, ids, gates, out, n, k, count, stride,
+                                                  offset, topk, first);
 }
 
 #endif

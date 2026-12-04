@@ -8,7 +8,11 @@
 #define GQA256_MIN_BLOCKS 2
 #endif
 #ifndef GQA256_FP8_MIN_BLOCKS
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define GQA256_FP8_MIN_BLOCKS 2
+#else
 #define GQA256_FP8_MIN_BLOCKS 3
+#endif
 #endif
 #ifndef GQA256_REDUCE_MIN_BLOCKS
 #define GQA256_REDUCE_MIN_BLOCKS 4

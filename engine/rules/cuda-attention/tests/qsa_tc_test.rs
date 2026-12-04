@@ -81,7 +81,9 @@ fn qsa_tc_selection() {
     );
     for rows in [1u64, 64, 2048] {
         let sz = [(Seqs, 2), (Context, 2048), (Rows, rows)];
-        for arch in ["sm_75", "sm_80", "sm_90", "sm_120", "sm_121"] {
+        for arch in [
+            "sm_61", "sm_70", "sm_75", "sm_80", "sm_90", "sm_120", "sm_121",
+        ] {
             let ex = common::cuda_dev(arch, Compute::Exact).pinned(pins.clone());
             let pick = |d: &Device| {
                 let p = lower(&g, 0, &sz, d).unwrap();
@@ -98,7 +100,7 @@ fn qsa_tc_selection() {
             assert_eq!(pick(&ex), "tessera_qsa_batch_v2");
             assert_eq!(
                 pick(&ex.with_compute(Compute::Bf16)),
-                if arch == "sm_75" {
+                if arch == "sm_61" {
                     "tessera_qsa_batch_v2"
                 } else {
                     "tessera_qsa_batch_tc_v2"
@@ -131,7 +133,7 @@ fn qsa_tc_parity() {
     let chunks = [mk(0, &mut n), mk(16, &mut n), mk(32, &mut n)];
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
     for cfg in runs() {
-        if cfg.gpu() != Some(Backend::Cuda) || Device::guess(&cfg).platform.bf16_tile().is_none() {
+        if cfg.gpu() != Some(Backend::Cuda) || Device::guess(&cfg).platform.fp16_tile().is_none() {
             continue;
         }
         let mut de = Device::guess(&cfg).pinned(pins.clone());

@@ -1,5 +1,6 @@
 // CUDA BF16 and FP8 MMA ragged prefill attention.
 #include <tessera/1/core>
+#include <tessera/1/mma>
 
 using namespace tessera;
 #if defined(TESSERA_CUDA)
@@ -40,7 +41,14 @@ TESSERA_FN float cs_exp2(float x) {
     float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y;
 }
 TESSERA_FN u32 cs_pack_bf16(float lo, float hi) {
-    u32 out; asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi)); return out;
+    return mma::f32x2_to_bf16x2(lo, hi);
+}
+TESSERA_FN u32 cs_pack_mma(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return mma::f32x2_to_bf16x2(lo, hi);
+#else
+    return prim::to_fp16x2(lo, hi);
+#endif
 }
 TESSERA_FN float2 cs_load_q2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 TESSERA_FN float2 cs_load_q2(const u16* p) {
@@ -74,10 +82,14 @@ TESSERA_FN u32 cs_e4m3x2(float lo, float hi) {
 }
 TESSERA_FN u32 cs_pack_e4m3x4(float a, float b, float c, float d) { return cs_e4m3x2(a, b) | (cs_e4m3x2(c, d) << 16u); }
 TESSERA_FN void cs_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    mma::mma_m16n8k16(d, a, b);
+#endif
 }
 TESSERA_FN void cs_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
@@ -90,28 +102,35 @@ TESSERA_FN void cs_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
 #endif
 }
 
-TESSERA_FN void cs_ldm_x4(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
-}
-TESSERA_FN void cs_ldm_x4_t(u32 d[4], const void* s) {
-    u32 a = u32(__cvta_generic_to_shared(s));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
-}
+TESSERA_FN void cs_ldm_x4(u32 d[4], const void* s) { mma::ldmatrix_x4(d, s); }
+TESSERA_FN void cs_ldm_x4_t(u32 d[4], const void* s) { mma::ldmatrix_x4_trans(d, s); }
 TESSERA_FN void cs_cp_async(void* dst, const void* src, u32 bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 a = u32(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#else
+    if (bytes != 0u) {
+        uint4 v = *reinterpret_cast<const uint4*>(src);
+        *reinterpret_cast<uint4*>(dst) = make_uint4(
+            mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
+            mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
+    } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+#endif
 }
-TESSERA_FN void cs_cp_async16(void* dst, const void* src) {
-    u32 a = u32(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                 :: "r"(a), "l"(src) : "memory");
+TESSERA_FN void cs_cp_async16(void* dst, const void* src) { cs_cp_async(dst, src, 16u); }
+TESSERA_FN void cs_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
-TESSERA_FN void cs_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-TESSERA_FN void cs_cp_wait() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+TESSERA_FN void cs_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
 TESSERA_FN u32 cs_swiz(u32 row, u32 col) { return col ^ ((row & 7u) << 3u); }
 template <u32 D> TESSERA_FN u32 cs_swiz8(u32 row, u32 col) {
     return col ^ ((row & ((D >> 4u) - 1u)) << 4u);
@@ -139,17 +158,30 @@ TESSERA_FN bool cs_fast_row0(
 
 template <u32 KV_FMT>
 TESSERA_FN uint4 cs_load8_bf16(const u8* buf, u64 off) {
-    if constexpr (KV_FMT == 1u) return *reinterpret_cast<const uint4*>(buf + (off << 1u));
+    if constexpr (KV_FMT == 1u) {
+        uint4 v = *reinterpret_cast<const uint4*>(buf + (off << 1u));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        return v;
+#else
+        return make_uint4(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
+                          mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
+#endif
+    }
     if constexpr (KV_FMT == 2u) {
         uint2 raw = *reinterpret_cast<const uint2*>(buf + off);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         float4 lo = prim::from_e4m3x4(raw.x), hi = prim::from_e4m3x4(raw.y);
-        return make_uint4(cs_pack_bf16(lo.x, lo.y), cs_pack_bf16(lo.z, lo.w),
-                          cs_pack_bf16(hi.x, hi.y), cs_pack_bf16(hi.z, hi.w));
+        return make_uint4(cs_pack_mma(lo.x, lo.y), cs_pack_mma(lo.z, lo.w),
+                          cs_pack_mma(hi.x, hi.y), cs_pack_mma(hi.z, hi.w));
+#else
+        return make_uint4(mma::e4m3x2_to_f16x2(u16(raw.x)), mma::e4m3x2_to_f16x2(u16(raw.x >> 16u)),
+                          mma::e4m3x2_to_f16x2(u16(raw.y)), mma::e4m3x2_to_f16x2(u16(raw.y >> 16u)));
+#endif
     }
     const float* fp = reinterpret_cast<const float*>(buf + (off << 2u));
     float4 v0 = *reinterpret_cast<const float4*>(fp), v1 = *reinterpret_cast<const float4*>(fp + 4u);
-    return make_uint4(cs_pack_bf16(v0.x, v0.y), cs_pack_bf16(v0.z, v0.w),
-                      cs_pack_bf16(v1.x, v1.y), cs_pack_bf16(v1.z, v1.w));
+    return make_uint4(cs_pack_mma(v0.x, v0.y), cs_pack_mma(v0.z, v0.w),
+                      cs_pack_mma(v1.x, v1.y), cs_pack_mma(v1.z, v1.w));
 }
 
 // Scalar relative-bias dot product for non-contiguous query positions.
@@ -636,7 +668,7 @@ TESSERA_FN void cs_attend_slot(
                         float p3 = (fast_tile || sc[nt][3] > CS_CUT) ? cs_exp2(sc[nt][3] - ms1_e) : 0.0f;
                         rs0 += p0 + p1; rs1 += p2 + p3;
                         u32 ks = nt >> 1u, hi = (nt & 1u) << 1u;
-                        p_a[ks][hi] = cs_pack_bf16(p0, p1); p_a[ks][hi + 1u] = cs_pack_bf16(p2, p3);
+                        p_a[ks][hi] = cs_pack_mma(p0, p1); p_a[ks][hi + 1u] = cs_pack_mma(p2, p3);
                     }
                 }
                 if constexpr (USE_FP8) { rs0 *= (1.0f / 256.0f); rs1 *= (1.0f / 256.0f); }
@@ -835,11 +867,11 @@ TESSERA_FN void cs_sunk_body(
             u32 qv[4] = {0u, 0u, 0u, 0u};
             if (qp0 != nullptr) {
                 float2 a0 = cs_load_q2(qp0 + c0), a2 = cs_load_q2(qp0 + c1);
-                qv[0] = cs_pack_bf16(a0.x * sc_l2, a0.y * sc_l2); qv[2] = cs_pack_bf16(a2.x * sc_l2, a2.y * sc_l2);
+                qv[0] = cs_pack_mma(a0.x * sc_l2, a0.y * sc_l2); qv[2] = cs_pack_mma(a2.x * sc_l2, a2.y * sc_l2);
             }
             if (qp1 != nullptr) {
                 float2 a1 = cs_load_q2(qp1 + c0), a3 = cs_load_q2(qp1 + c1);
-                qv[1] = cs_pack_bf16(a1.x * sc_l2, a1.y * sc_l2); qv[3] = cs_pack_bf16(a3.x * sc_l2, a3.y * sc_l2);
+                qv[1] = cs_pack_mma(a1.x * sc_l2, a1.y * sc_l2); qv[3] = cs_pack_mma(a3.x * sc_l2, a3.y * sc_l2);
             }
             if (ks < Q_RK) {
                 q_a[ks][0] = qv[0]; q_a[ks][1] = qv[1]; q_a[ks][2] = qv[2]; q_a[ks][3] = qv[3];
@@ -855,12 +887,12 @@ TESSERA_FN void cs_sunk_body(
         if (row0 < rows) {
             const float* rp = rel_a + (u64(row0) * heads + hq) * CS_RD;
             float2 v0 = *reinterpret_cast<const float2*>(rp + c0), v2 = *reinterpret_cast<const float2*>(rp + c1);
-            r_a[0] = cs_pack_bf16(v0.x * CS_LOG2E, v0.y * CS_LOG2E); r_a[2] = cs_pack_bf16(v2.x * CS_LOG2E, v2.y * CS_LOG2E);
+            r_a[0] = cs_pack_mma(v0.x * CS_LOG2E, v0.y * CS_LOG2E); r_a[2] = cs_pack_mma(v2.x * CS_LOG2E, v2.y * CS_LOG2E);
         }
         if (row1 < rows) {
             const float* rp = rel_a + (u64(row1) * heads + hq) * CS_RD;
             float2 v1 = *reinterpret_cast<const float2*>(rp + c0), v3 = *reinterpret_cast<const float2*>(rp + c1);
-            r_a[1] = cs_pack_bf16(v1.x * CS_LOG2E, v1.y * CS_LOG2E); r_a[3] = cs_pack_bf16(v3.x * CS_LOG2E, v3.y * CS_LOG2E);
+            r_a[1] = cs_pack_mma(v1.x * CS_LOG2E, v1.y * CS_LOG2E); r_a[3] = cs_pack_mma(v3.x * CS_LOG2E, v3.y * CS_LOG2E);
         }
     }
     if constexpr (USE_FP8) {

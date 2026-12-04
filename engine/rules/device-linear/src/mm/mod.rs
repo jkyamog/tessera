@@ -365,10 +365,10 @@ fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn mm_needs(k: &FastMm) -> Needs {
-    let i4 = k.form.name() == "int4_g32";
+    let fp16 = matches!(k.form.name(), "int4_g32" | "bf16");
     Needs {
-        fp16_tile: i4,
-        bf16_tile: !i4 && k.kind != MmKind::F32Narrow,
+        fp16_tile: fp16,
+        bf16_tile: !fp16 && k.kind != MmKind::F32Narrow,
         mxfp8_tile: k.kind.needs_mxfp8_tile(),
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(

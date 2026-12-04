@@ -10,6 +10,11 @@ using namespace tessera;
 
 namespace {
 
+#if __CUDA_ARCH__ < 800
+constexpr float DEC_P_SCALE = 32768.0f;
+constexpr float DEC_P_INV = 1.0f / 32768.0f;
+#endif
+
 TESSERA_FN u32 dec_pack_bf16x2(float lo, float hi) {
 #if __CUDA_ARCH__ >= 800
     u32 o;
@@ -133,6 +138,9 @@ TESSERA_FN void dec_tc_write_row(
             }
         }
         float sc = (seen && dec_live(denom)) ? (corr / denom) : 0.0f;
+#if __CUDA_ARCH__ < 800
+        sc *= DEC_P_INV;
+#endif
         u64 ob = list * 128ull + u64(d_base) + u64(2u * t);
         #pragma unroll
         for (u32 dn = 0u; dn < 8u; dn++) {
@@ -148,8 +156,13 @@ TESSERA_FN void dec_tc_write_row(
         u64 ob = pbase + 2ull + u64(d_base) + u64(2u * t);
         #pragma unroll
         for (u32 dn = 0u; dn < 8u; dn++) {
+#if __CUDA_ARCH__ < 800
+            a.out[ob + u64(dn * 8u)] = acc[dn][q_pair * 2u] * DEC_P_INV;
+            a.out[ob + u64(dn * 8u + 1u)] = acc[dn][q_pair * 2u + 1u] * DEC_P_INV;
+#else
             a.out[ob + u64(dn * 8u)] = acc[dn][q_pair * 2u];
             a.out[ob + u64(dn * 8u + 1u)] = acc[dn][q_pair * 2u + 1u];
+#endif
         }
     }
 }
@@ -360,8 +373,13 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                         ls1 += p10 + p11;
                         u32 kk = nt >> 1u;
                         u32 off = (nt & 1u) * 2u;
+#if __CUDA_ARCH__ < 800
+                        p_frag[kk][off] = dec_pack_bf16x2(p00 * DEC_P_SCALE, p01 * DEC_P_SCALE);
+                        p_frag[kk][off + 1u] = dec_pack_bf16x2(p10 * DEC_P_SCALE, p11 * DEC_P_SCALE);
+#else
                         p_frag[kk][off] = dec_pack_bf16x2(p00, p01);
                         p_frag[kk][off + 1u] = dec_pack_bf16x2(p10, p11);
+#endif
                     }
                     ls0 += __shfl_xor_sync(0xffffffffu, ls0, 1);
                     ls0 += __shfl_xor_sync(0xffffffffu, ls0, 2);

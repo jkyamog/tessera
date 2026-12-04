@@ -144,7 +144,10 @@ fn qsa_tc_parity() {
         );
         let init_pages = |r: &mut dyn tessera_run::Run, pl: &tessera_lower::Plan| {
             for slot in [pl.table, pl.index_table].into_iter().flatten() {
-                let pages: Vec<u8> = (0..slot.len as u32).flat_map(u32::to_le_bytes).collect();
+                let pages: Vec<u8> = (0..slot.len as u32)
+                    .rev()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
                 r.held_mut().upload(slot, &pages).unwrap();
             }
         };

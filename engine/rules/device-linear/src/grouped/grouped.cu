@@ -42,7 +42,7 @@ static __device__ __forceinline__ u32 calib_pack2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return mma::f32x2_to_bf16x2(lo, hi);
 #else
-    return mma::f32x2_to_f16x2(lo, hi);
+    return prim::to_fp16x2(lo, hi);
 #endif
 }
 

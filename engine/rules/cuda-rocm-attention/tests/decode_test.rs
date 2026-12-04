@@ -548,7 +548,7 @@ fn cuda_live() -> Option<(tessera_lower::Settings, Platform)> {
 }
 
 fn cuda_bf16_live() -> Option<(Settings, Platform)> {
-    cuda_live().filter(|(_, p)| p.bf16_tile().is_some())
+    cuda_live().filter(|(_, p)| p.fp16_tile().is_some())
 }
 
 #[test]

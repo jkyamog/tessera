@@ -136,8 +136,8 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 // Volta m8n8k4 tensor-core implementation of m16n8k16 f16 MMA.
-static __device__ __noinline__ void mma_m16n8k16_sm70(
-    float d[4], u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+static __device__ __noinline__ float4 mma_m16n8k16_sm70(
+    u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
     constexpr u32 FULL = 0xFFFFFFFFu;
     u32 lane = threadIdx.x & 31u;
     u32 r = (lane & 3u) | ((lane & 16u) >> 2u);
@@ -145,12 +145,15 @@ static __device__ __noinline__ void mma_m16n8k16_sm70(
     u32 src0 = (r << 2u) | ((qp & 1u) << 1u);
     u32 src1 = src0 | 1u;
     bool hi_k = qp >= 2u;
-    u32 qb0 = hi_k ? __shfl_sync(FULL, b1, src0) : __shfl_sync(FULL, b0, src0);
-    u32 qb1 = hi_k ? __shfl_sync(FULL, b1, src1) : __shfl_sync(FULL, b0, src1);
-    u32 qa00 = hi_k ? __shfl_sync(FULL, a2, src0) : __shfl_sync(FULL, a0, src0);
-    u32 qa01 = hi_k ? __shfl_sync(FULL, a2, src1) : __shfl_sync(FULL, a0, src1);
-    u32 qa10 = hi_k ? __shfl_sync(FULL, a3, src0) : __shfl_sync(FULL, a1, src0);
-    u32 qa11 = hi_k ? __shfl_sync(FULL, a3, src1) : __shfl_sync(FULL, a1, src1);
+    u32 b0_s0 = __shfl_sync(FULL, b0, src0), b1_s0 = __shfl_sync(FULL, b1, src0);
+    u32 b0_s1 = __shfl_sync(FULL, b0, src1), b1_s1 = __shfl_sync(FULL, b1, src1);
+    u32 qb0 = hi_k ? b1_s0 : b0_s0, qb1 = hi_k ? b1_s1 : b0_s1;
+    u32 a0_s0 = __shfl_sync(FULL, a0, src0), a2_s0 = __shfl_sync(FULL, a2, src0);
+    u32 a0_s1 = __shfl_sync(FULL, a0, src1), a2_s1 = __shfl_sync(FULL, a2, src1);
+    u32 qa00 = hi_k ? a2_s0 : a0_s0, qa01 = hi_k ? a2_s1 : a0_s1;
+    u32 a1_s0 = __shfl_sync(FULL, a1, src0), a3_s0 = __shfl_sync(FULL, a3, src0);
+    u32 a1_s1 = __shfl_sync(FULL, a1, src1), a3_s1 = __shfl_sync(FULL, a3, src1);
+    u32 qa10 = hi_k ? a3_s0 : a1_s0, qa11 = hi_k ? a3_s1 : a1_s1;
     float d0[8] = {}, d1[8] = {};
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
@@ -174,11 +177,13 @@ static __device__ __noinline__ void mma_m16n8k16_sm70(
         float p3 = (hi4 ? v[7] : v[3]) + __shfl_xor_sync(FULL, hi4 ? v[3] : v[7], 4);
         float q0 = (hi8 ? p2 : p0) + __shfl_xor_sync(FULL, hi8 ? p0 : p2, 8);
         float q1 = (hi8 ? p3 : p1) + __shfl_xor_sync(FULL, hi8 ? p1 : p3, 8);
-        o0 += __shfl_sync(FULL, q0, src_d);
-        o1 += __shfl_sync(FULL, q1, src_d);
+        o0 = __shfl_sync(FULL, q0, src_d);
+        o1 = __shfl_sync(FULL, q1, src_d);
     };
-    red(d0, d[0], d[1]);
-    red(d1, d[2], d[3]);
+    float4 out;
+    red(d0, out.x, out.y);
+    red(d1, out.z, out.w);
+    return out;
 }
 #endif
 
@@ -198,7 +203,8 @@ TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[2]), "r"(a[3]), "r"(b[1]));
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    mma_m16n8k16_sm70(d, a[0], a[1], a[2], a[3], b[0], b[1]);
+    float4 r = mma_m16n8k16_sm70(a[0], a[1], a[2], a[3], b[0], b[1]);
+    d[0] += r.x; d[1] += r.y; d[2] += r.z; d[3] += r.w;
 #else
     (void)d; (void)a; (void)b;
 #endif

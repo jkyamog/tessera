@@ -68,7 +68,7 @@ fn grouped_mxfp8_cuda_parity() {
         .collect();
     let ids = Tensor::u32(vec![rows, topk], id_vec);
 
-    // Cover single partial slab (k=128) and misaligned multi-slab tail (k=288) on MXFP8, plus NVFP4.
+    // Partial slab, multi-slab tail (MXFP8), and NVFP4.
     for (form_name, want_def, ks) in [
         ("mxfp8", "PBF16_W_FORM 1", &[128usize, 288][..]),
         ("nvfp4", "PBF16_W_FORM 2", &[128usize][..]),
@@ -111,7 +111,8 @@ fn grouped_mxfp8_cuda_parity() {
                         let dev = Device::default()
                             .on(plat.clone())
                             .with(&recipe)
-                            .pinned(pins);
+                            .pinned(pins)
+                            .favoring("picked_bf16");
                         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
                         let gemm = plan
                             .steps

@@ -585,7 +585,13 @@ fn hc_mix_parity() {
         let g = hc_down_inject_graph(k as u64, n_dn as u64, n_inj as u64, dt_hn, Bf16);
         let g_ref = hc_down_inject_graph(k as u64, n_dn as u64, n_inj as u64, F32, F32);
         let dev = cuda_dev(&settings, &platform, bf16_store, bf16_store, compute);
-        let plans = lower_pair(&g, rows, &dev, &["cuda_hc_down_inject"], false);
+        let plans = lower_pair(
+            &g,
+            rows,
+            &dev.clone().favoring("cuda_hc_down_inject"),
+            &["cuda_hc_down_inject"],
+            false,
+        );
         let hn_in = make_tensor(vec![rows, k], dt_hn, &mut rng, 0.4);
         let w_dn = make_tensor(vec![n_dn, k], Bf16, &mut rng, 0.15);
         let w_inj = make_tensor(vec![n_inj, k], Bf16, &mut rng, 0.15);

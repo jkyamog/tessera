@@ -37,12 +37,8 @@ constexpr bool CS_HAVE_FP8_256 = false;
 template <bool FP8> struct CsKvElem { using type = u16; };
 template <> struct CsKvElem<true> { using type = u8; };
 
-TESSERA_FN float cs_exp2(float x) {
-    float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y;
-}
-TESSERA_FN u32 cs_pack_bf16(float lo, float hi) {
-    return mma::f32x2_to_bf16x2(lo, hi);
-}
+TESSERA_FN float cs_exp2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+TESSERA_FN u32 cs_pack_bf16(float lo, float hi) { return mma::f32x2_to_bf16x2(lo, hi); }
 TESSERA_FN u32 cs_pack_mma(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return mma::f32x2_to_bf16x2(lo, hi);
@@ -61,18 +57,10 @@ TESSERA_FN float4 cs_load_q4(const u16* p) {
     return make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xffff0000u),
                        __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xffff0000u));
 }
-TESSERA_FN void cs_store_out2(float* p, float a, float b) {
-    *reinterpret_cast<float2*>(p) = make_float2(a, b);
-}
-TESSERA_FN void cs_store_out2(u16* p, float a, float b) {
-    *reinterpret_cast<u32*>(p) = cs_pack_bf16(a, b);
-}
-TESSERA_FN void cs_store_out4(float* p, float a, float b, float c, float d) {
-    *reinterpret_cast<float4*>(p) = make_float4(a, b, c, d);
-}
-TESSERA_FN void cs_store_out4(u16* p, float a, float b, float c, float d) {
-    *reinterpret_cast<uint2*>(p) = make_uint2(cs_pack_bf16(a, b), cs_pack_bf16(c, d));
-}
+TESSERA_FN void cs_store_out2(float* p, float a, float b) { *reinterpret_cast<float2*>(p) = make_float2(a, b); }
+TESSERA_FN void cs_store_out2(u16* p, float a, float b) { *reinterpret_cast<u32*>(p) = cs_pack_bf16(a, b); }
+TESSERA_FN void cs_store_out4(float* p, float a, float b, float c, float d) { *reinterpret_cast<float4*>(p) = make_float4(a, b, c, d); }
+TESSERA_FN void cs_store_out4(u16* p, float a, float b, float c, float d) { *reinterpret_cast<uint2*>(p) = make_uint2(cs_pack_bf16(a, b), cs_pack_bf16(c, d)); }
 TESSERA_FN u32 cs_e4m3x2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
     u16 out; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi)); return out;
@@ -81,9 +69,7 @@ TESSERA_FN u32 cs_e4m3x2(float lo, float hi) {
 #endif
 }
 TESSERA_FN u32 cs_pack_e4m3x4(float a, float b, float c, float d) { return cs_e4m3x2(a, b) | (cs_e4m3x2(c, d) << 16u); }
-TESSERA_FN void cs_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    mma::mma_staged_m16n8k16(d, a, b);
-}
+TESSERA_FN void cs_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) { mma::mma_staged_m16n8k16(d, a, b); }
 TESSERA_FN void cs_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
     asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
@@ -100,17 +86,11 @@ TESSERA_FN void cs_ldm_x4_t(u32 d[4], const void* s) { mma::ldmatrix_x4_trans(d,
 TESSERA_FN void cs_cp_async(void* dst, const void* src, u32 bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 a = u32(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"(a), "l"(src), "r"(bytes) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes) : "memory");
 #else
-    if (bytes != 0u) {
-        uint4 v = *reinterpret_cast<const uint4*>(src);
-        *reinterpret_cast<uint4*>(dst) = make_uint4(
-            mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
-            mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
-    } else {
-        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-    }
+    uint4 v = bytes ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(dst) = make_uint4(
+        mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y), mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
 #endif
 }
 TESSERA_FN void cs_cp_async16(void* dst, const void* src) { cs_cp_async(dst, src, 16u); }
@@ -515,9 +495,34 @@ TESSERA_FN void cs_attend_slot(
             if (warp_on) {
                 bool all_in = (k0 >= sm.wspan_s[warp][2]) && (k0 + BK <= sm.wspan_s[warp][3]);
                 float sc[NT_K][4];
+                constexpr u32 Q_RK = CsSmem<D, USE_FP8>::Q_RK;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                if constexpr (!USE_FP8) {
+                    u32 r = mma::sm70_qp_r(lane), qp = mma::sm70_qp_id(lane);
+#pragma unroll
+                    for (u32 nt = 0u; nt < NT_K; nt++) {
+                        u32 kr = nt * 8u + r;
+                        mma::Sm70Acc t; t.zero();
+#pragma unroll
+                        for (u32 ks = 0u; ks < KS; ks++) {
+                            u32 qa_cur[4];
+                            if constexpr (Q_RK < KS) {
+                                if (ks >= Q_RK) {
+                                    uint4 qv = *reinterpret_cast<const uint4*>(sm.q_s[warp][ks - Q_RK][lane]);
+                                    qa_cur[0] = qv.x; qa_cur[1] = qv.y; qa_cur[2] = qv.z; qa_cur[3] = qv.w;
+                                }
+                            }
+                            const u32* qa = (Q_RK == KS || ks < Q_RK) ? q_a[ks] : qa_cur;
+                            uint2 bv = *reinterpret_cast<const uint2*>(&sm.s_k[kr][cs_swiz(kr, ks * 16u + (qp << 2u))]);
+                            u32 qb[2] = {bv.x, bv.y};
+                            t.mma_qp(qa, qb);
+                        }
+                        t.flush_store(sc[nt], lane);
+                    }
+                }
+#else
 #pragma unroll
                 for (u32 nt = 0u; nt < NT_K; nt++) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
-                constexpr u32 Q_RK = CsSmem<D, USE_FP8>::Q_RK;
 #pragma unroll
                 for (u32 ks = 0u; ks < KS; ks++) {
                     u32 qa_cur[4];
@@ -540,6 +545,7 @@ TESSERA_FN void cs_attend_slot(
                         }
                     }
                 }
+#endif
                 bool warp_full = (sm.meta_s[1] + warp * 16u + 16u) <= rows;
                 bool fast_tile = all_in && warp_full && (rel_win == 0u || (sm.meta_s[5] != 0u));
                 float qi0 = 1.0f, qi1 = 1.0f;
@@ -707,6 +713,27 @@ TESSERA_FN void cs_attend_slot(
                         }
                     }
                 } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                    u32 r = mma::sm70_qp_r(lane), qp = mma::sm70_qp_id(lane);
+#pragma unroll
+                    for (u32 ks = 0u; ks < P_KS; ks++) mma::sm70_prep_a(p_a[ks], p_a[ks], lane);
+#pragma unroll
+                    for (u32 dt = 0u; dt < DT; dt++) {
+                        u32 dc = dt * 8u + r;
+                        mma::Sm70Acc t; t.zero();
+#pragma unroll
+                        for (u32 ks = 0u; ks < P_KS; ks++) {
+                            u32 vr = ks * 16u + (qp << 2u);
+                            u32 v0 = sm.s_v[vr][cs_swiz(vr, dc)];
+                            u32 v1 = sm.s_v[vr + 1u][cs_swiz(vr + 1u, dc)];
+                            u32 v2 = sm.s_v[vr + 2u][cs_swiz(vr + 2u, dc)];
+                            u32 v3 = sm.s_v[vr + 3u][cs_swiz(vr + 3u, dc)];
+                            u32 qb[2] = {v0 | (v1 << 16u), v2 | (v3 << 16u)};
+                            t.mma_qp(p_a[ks], qb);
+                        }
+                        t.flush_add(o_acc[dt], lane);
+                    }
+#else
 #pragma unroll
                     for (u32 ks = 0u; ks < P_KS; ks++) {
                         u32 vr = ks * 16u + (lane & 15u);
@@ -717,6 +744,7 @@ TESSERA_FN void cs_attend_slot(
                             cs_mma_bf16(o_acc[dt], p_a[ks], vb); cs_mma_bf16(o_acc[dt + 1u], p_a[ks], vb + 2u);
                         }
                     }
+#endif
                 }
             }
             frow_cur = frow_nxt; use_fcur = use_fnxt;
@@ -866,6 +894,9 @@ TESSERA_FN void cs_sunk_body(
                 float2 a1 = cs_load_q2(qp1 + c0), a3 = cs_load_q2(qp1 + c1);
                 qv[1] = cs_pack_mma(a1.x * sc_l2, a1.y * sc_l2); qv[3] = cs_pack_mma(a3.x * sc_l2, a3.y * sc_l2);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            mma::sm70_prep_a(qv, qv, lane);
+#endif
             if (ks < Q_RK) {
                 q_a[ks][0] = qv[0]; q_a[ks][1] = qv[1]; q_a[ks][2] = qv[2]; q_a[ks][3] = qv[3];
             } else {

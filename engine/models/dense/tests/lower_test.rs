@@ -207,7 +207,8 @@ fn mla_stacked_permute() {
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let mut platform = Platform::assumed(Limits::assumed());
     (platform.units, platform.bandwidth) = (48, 273e9);
-    platform.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let row = platform.row.as_mut().unwrap();
+    (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
     let base = Device::default().pinned(Pins::all(BF16_FORM)).on(platform);
     let sizes = [(Seqs, 4), (Rows, 8), (Context, 64)];
     let dev = base
@@ -619,7 +620,8 @@ fn mla_int4_runs() {
 
     // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
     let mut sm121 = sm121_plat();
-    sm121.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let row = sm121.row.as_mut().unwrap();
+    (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
     let cuda_dev = Device::stored(sm121, &Settings::default())
         .unwrap()
         .pinned(pins.clone());
@@ -705,5 +707,39 @@ fn mla_int4_runs() {
                 );
             }
         }
+    }
+}
+
+fn plan_kernels(moe: bool, arch: &str, rows: u64) -> Vec<String> {
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
+    let platform = Platform::preset("cuda", arch).unwrap();
+    let device = Device::guess(&Settings::default())
+        .on(platform)
+        .pinned(pins);
+    let graph = if moe {
+        stepper::<Norm, Moe>(&Config::qwen3_moe_small())
+    } else {
+        stepper::<Norm, Swiglu>(&Config::qwen3_small())
+    };
+    let sizes = [(Seqs, 4), (Rows, rows), (Context, 64)];
+    let plan = lower(&graph, 0, &sizes, &device).unwrap();
+    plan.steps
+        .iter()
+        .map(|s| s.kernel.name().to_string())
+        .collect()
+}
+
+#[test]
+fn sm80_bf16_plans() {
+    let has = |p: &[String], k: &str| p.iter().any(|n| n.as_str() == k);
+    for arch in ["sm_80", "sm_120"] {
+        let p = plan_kernels(false, arch, 64);
+        assert!(
+            has(&p, "fast_mm_bf16") && has(&p, "fast_mm_bf16_sk"),
+            "{arch}"
+        );
+        assert!(!has(&p, "lanes_split_bf16"), "{arch}");
+        let q = plan_kernels(true, arch, 64);
+        assert!(has(&q, "cuda_picked_bf16"), "{arch} moe");
     }
 }

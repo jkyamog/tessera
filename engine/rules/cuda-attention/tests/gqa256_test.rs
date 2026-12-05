@@ -50,16 +50,7 @@ fn gqa256_selection_and_splitk() {
         "expected fast_gqa256_attend on whole listed, got {names_whole:?}"
     );
 
-    let dev61 = cuda_dev("sm_61");
-    let plan61 = lower(&g_pf, 0, &[(Seqs, 1), (Context, 256), (Rows, 64)], &dev61).unwrap();
-    assert!(
-        plan61
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_attend"),
-        "sm_61 without fp16_tile should not pick fast_gqa256_attend"
-    );
-    for arch in ["sm_70", "sm_75"] {
+    for (arch, want) in [("sm_61", false), ("sm_70", true), ("sm_75", true)] {
         let p = lower(
             &g_pf,
             0,
@@ -67,10 +58,11 @@ fn gqa256_selection_and_splitk() {
             &cuda_dev(arch),
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             p.steps
                 .iter()
                 .any(|s| s.kernel.name() == "fast_gqa256_attend"),
+            want,
             "{arch}"
         );
     }

@@ -184,15 +184,12 @@ static __device__ __forceinline__ void mma_tile(
     constexpr u32 TB = 16u * K2;
     constexpr u32 CHUNK = 4u / NT;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
-    bool input_side =
-        (*reinterpret_cast<const u32*>(w + 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
+    bool input_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 local = input_side ? (u64(ib0) * (n >> 1u) + u64(ob) * 64u)
                            : (u64(ob) * (k >> 1u) + u64(ib0) * 64u);
-    const u8* gb = mat + local * TB;
-    bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
+    const u8* gb = mat + local * TB; bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
-    u32 nw[8];
-    trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
+    u32 nw[8]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     trellis::Sm70Acc acc_q[NT]; trellis::sm70_zero<NT>(acc_q); auto& dst_acc = acc_q;
@@ -376,8 +373,7 @@ DTR_K2_DEF(dtr_k2_gen4, 4u)
 static __device__ __forceinline__ bool ptr_start(
     const u8* w, const u32* ids, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count,
     u32 first, u32 bits, u32& ob, u32& r, u32& raw, u32& ek, const u8*& mat) {
-    ob = blockIdx.x;
-    r = blockIdx.y;
+    ob = blockIdx.x; r = blockIdx.y;
     if (ob >= (n >> 7u) || r >= rows) return false;
     u32 tid = threadIdx.x;
     raw = ids[r];
@@ -397,25 +393,19 @@ template <u32 K2, u32 BOOK, bool TURNED>
 static __device__ __forceinline__ void ptr_accum(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, u32 n, u32 k, u32 repeat,
     u32 raw, u32 ob, u32 r, u32 ib0, u32 ib1, ptr_smem& sm, float acc[1][4]) {
-    constexpr u32 TB = 16u * K2;
-    constexpr u32 CHUNK = PTR_CHUNK;
+    constexpr u32 TB = 16u * K2, CHUNK = PTR_CHUNK;
     constexpr bool EVICT = PTR_EVICT != 0;
-    u32 tid = threadIdx.x;
-    u32 lane = tid & 31u;
-    u32 j = tid >> 5u;
+    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool input_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 local = input_side ? (u64(ob) * 64u) : (u64(ob) * (k >> 1u));
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
-    const u8* gb = mat + local * TB + u64(ib0) * sG;
-    bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-    u32 nw[8];
-    trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
+    const u8* gb = mat + local * TB + u64(ib0) * sG; bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
+    u32 nw[8]; trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     trellis::Sm70Acc acc_q[1]; trellis::sm70_zero<1u>(acc_q); auto& dst_acc = acc_q;
 #else
-    acc[0][0] = 0.0f; acc[0][1] = 0.0f; acc[0][2] = 0.0f; acc[0][3] = 0.0f;
-    auto& dst_acc = acc;
+    acc[0][0] = 0.0f; acc[0][1] = 0.0f; acc[0][2] = 0.0f; acc[0][3] = 0.0f; auto& dst_acc = acc;
 #endif
     const trellis::x_t* xr = x + u64(r / repeat) * k;
     const float* sur = TURNED ? (su + u64(raw) * k) : nullptr;

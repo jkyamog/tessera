@@ -97,9 +97,10 @@ fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
     for &rows in rows_list {
         let sz = [(Seqs, 2), (Context, ctx), (Rows, rows)];
-        for arch in [
+        let a = [
             "sm_61", "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_120", "sm_121",
-        ] {
+        ];
+        for arch in a {
             let ex = common::cuda_dev(arch, Compute::Exact).pinned(pins.clone());
             let want = if arch == "sm_61" { V2 } else { TC };
             assert_eq!(qsa_entry(g, &sz, &ex), V2);
@@ -160,11 +161,11 @@ fn qsa_tc_parity() {
             let pl = lower(&g, 0, &sz, d).unwrap();
             let mut r = open(pl.clone(), &cfg).unwrap();
             for slot in [pl.table, pl.index_table].into_iter().flatten() {
-                let pages: Vec<u8> = (0..slot.len as u32)
+                let ids: Vec<u8> = (0..slot.len as u32)
                     .rev()
                     .flat_map(u32::to_le_bytes)
                     .collect();
-                r.held_mut().upload(slot, &pages).unwrap();
+                r.held_mut().upload(slot, &ids).unwrap();
             }
             r.load(0, w.view()).unwrap();
             r

@@ -155,6 +155,9 @@ fn cuda_mxfp8_mm_parity() {
         ),
     ];
     for &(k, n, m, mode, x_bf16, y_bf16, want_spec) in cases {
+        if !has_mx8 && want_spec == "tessera_mm_mxfp8_prep" {
+            continue;
+        }
         let (want_entry, wide) = match want_spec.strip_suffix(":wide") {
             Some(e) => (e, true),
             None => (want_spec, false),

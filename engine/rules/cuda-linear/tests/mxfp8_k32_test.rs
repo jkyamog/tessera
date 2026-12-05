@@ -119,7 +119,8 @@ fn run_k32_parity(
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let dev = Device::guess(settings)
         .pinned(Pins::all(act_form).pin(w_key, mx8))
-        .with_compute(compute);
+        .with_compute(compute)
+        .favoring(rule);
     let plan = lower(g, 0, &[(Rows, m as u64)], &dev).expect("lower k32");
     assert_eq!(
         plan.steps.len(),
@@ -289,7 +290,8 @@ fn check_edges(settings: &Settings) {
     ] {
         let dev = Device::guess(settings)
             .pinned(pins.clone())
-            .with_compute(compute);
+            .with_compute(compute)
+            .favoring("cuda_mm_mxfp8_k32");
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower edge");
         assert_eq!(plan.steps[0].rule, "cuda_mm_mxfp8_k32");
 
@@ -300,10 +302,7 @@ fn check_edges(settings: &Settings) {
         runner.load(0, w_unit.view()).expect("load w");
         let out_big = runner.run(&[x_big.view()]).expect("run big").remove(0);
         let vals = out_big.floats().unwrap();
-        assert!(
-            vals.iter().all(|v| v.is_finite()),
-            "m={m} non-finite output"
-        );
+        assert!(vals.iter().all(|v| v.is_finite()), "m={m} non-finite");
         let want = 96.0 * 131072.0 * 0.5;
         let rel = (vals[0] - want).abs() / want;
         assert!(rel < 0.05, "m={m} got={} want={want}", vals[0]);

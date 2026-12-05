@@ -87,7 +87,7 @@ fn cuda_mxfp8_mm_parity() {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
-    if platform.bf16_tile().is_none() {
+    if platform.fp16_tile().is_none() {
         return;
     }
     let rows = [Dim::bounded(Rows, 2048)];
@@ -198,7 +198,7 @@ fn cuda_mxfp8_mx8_k2304() {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
-    if platform.bf16_tile().is_none() {
+    if platform.fp16_tile().is_none() {
         return;
     }
     let rows = [Dim::bounded(Rows, 2048)];
@@ -356,7 +356,7 @@ fn cuda_mxfp8_multi_k2304() {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
-    if platform.bf16_tile().is_none() {
+    if platform.fp16_tile().is_none() {
         return;
     }
     let wide_case = (

@@ -95,6 +95,62 @@ TESSERA_FN float e4m3_to_f32(u32 byte) {
     return e4m3x2_to_f32x2(byte & 0xFFu).x;
 }
 
+// Decodes 8 packed E2M1 nibbles into two float4 vectors.
+TESSERA_FN void e2m1x8_to_f32(u32 q, float4& lo, float4& hi) {
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    u32 h0, h1, h2, h3;
+    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(q));
+    lo = make_float4(f16_to_f32(h0 & 0xFFFFu), f16_to_f32(h0 >> 16u),
+                     f16_to_f32(h1 & 0xFFFFu), f16_to_f32(h1 >> 16u));
+    hi = make_float4(f16_to_f32(h2 & 0xFFFFu), f16_to_f32(h2 >> 16u),
+                     f16_to_f32(h3 & 0xFFFFu), f16_to_f32(h3 >> 16u));
+#else
+    u32 h04 = ((q & 0x00080008u) << 12u) | ((q & 0x00070007u) << 9u);
+    u32 q1 = q >> 4u, q2 = q >> 8u, q3 = q >> 12u;
+    u32 h15 = ((q1 & 0x00080008u) << 12u) | ((q1 & 0x00070007u) << 9u);
+    u32 h26 = ((q2 & 0x00080008u) << 12u) | ((q2 & 0x00070007u) << 9u);
+    u32 h37 = ((q3 & 0x00080008u) << 12u) | ((q3 & 0x00070007u) << 9u);
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(0x74007400u));
+    lo = make_float4(f16_to_f32(h04 & 0xFFFFu), f16_to_f32(h15 & 0xFFFFu),
+                     f16_to_f32(h26 & 0xFFFFu), f16_to_f32(h37 & 0xFFFFu));
+    hi = make_float4(f16_to_f32(h04 >> 16u), f16_to_f32(h15 >> 16u),
+                     f16_to_f32(h26 >> 16u), f16_to_f32(h37 >> 16u));
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+// Decodes 8 E2M1 nibbles scaled by E4M3 into f16x2.
+TESSERA_FN uint4 e2m1x8_scaled_f16x2(u32 q, u8 sc_e4m3) {
+    u32 sc2 = e4m3x2_to_f16x2(static_cast<u16>(u32(sc_e4m3) * 0x0101u));
+    u32 h04 = ((q & 0x00080008u) << 12u) | ((q & 0x00070007u) << 9u);
+    u32 q1 = q >> 4u, q2 = q >> 8u, q3 = q >> 12u;
+    u32 h15 = ((q1 & 0x00080008u) << 12u) | ((q1 & 0x00070007u) << 9u);
+    u32 h26 = ((q2 & 0x00080008u) << 12u) | ((q2 & 0x00070007u) << 9u);
+    u32 h37 = ((q3 & 0x00080008u) << 12u) | ((q3 & 0x00070007u) << 9u);
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(sc2));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(sc2));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(sc2));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(sc2));
+    u32 r0, r1, r2, r3;
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r0) : "r"(h04), "r"(h15));
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r1) : "r"(h26), "r"(h37));
+    asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(r2) : "r"(h04), "r"(h15));
+    asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(r3) : "r"(h26), "r"(h37));
+    return make_uint4(r0, r1, r2, r3);
+}
+#endif
+
 TESSERA_FN u16 f32_to_bf16(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u16 out;
@@ -207,6 +263,20 @@ TESSERA_FN void sm70_btab_b(const u32* xb, u32 off, u32 lane, u32 qb[2]) {
     qb[1] = base[2];
 }
 
+// Loads unswizzled shared u16 A or B quadpair tile.
+template <u32 S>
+TESSERA_FN void sm70_ld_a(const u16 (*m)[S], u32 row, u32 kc, u32 qa[4]) {
+    uint2 v0 = *reinterpret_cast<const uint2*>(&m[row][kc]);
+    uint2 v1 = *reinterpret_cast<const uint2*>(&m[row + 8u][kc]);
+    qa[0] = v0.x; qa[1] = v0.y; qa[2] = v1.x; qa[3] = v1.y;
+}
+
+template <u32 S>
+TESSERA_FN void sm70_ld_b(const u16 (*m)[S], u32 row, u32 kc, u32 qb[2]) {
+    uint2 v = *reinterpret_cast<const uint2*>(&m[row][kc]);
+    qb[0] = v.x; qb[1] = v.y;
+}
+
 template <u32 KS>
 TESSERA_FN uint2 sm70_swiz_ld(const u32 (*s)[KS], u32 r, u32 ch, u32 wo) {
     u32 sw = (ch ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
@@ -248,6 +318,56 @@ TESSERA_FN void sm70_swiz_mma(
         sm70_swiz_mma<KS_N, 1u, KS>(sx, sw, mb, nb + (ni << 4u), lane, t);
 #pragma unroll
         for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].flush_add(acc[ni][mi], lane);
+    }
+}
+
+// Volta direct-load MMA step for grouped u16 tiles.
+template <u32 MI, bool FUSED, u32 S>
+TESSERA_FN void sm70_u16_mma(
+    const u16 (*sa)[S], const u16 (*sb)[S], u32 wm, u32 wn, u32 lane,
+    Sm70Acc* acc_q, float acc[MI][8][4]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane), ar = (wm * MI << 4u) + r;
+    auto b_row = [&](u32 ni) {
+        return FUSED ? (((ni >> 2u) << 6u) + (wn << 5u) + ((ni & 3u) << 3u))
+                     : ((wn << 6u) + (ni << 3u));
+    };
+    if constexpr (MI == 1u) {
+        (void)acc;
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 kc = (ks << 4u) + (qp << 2u), qa[4];
+            sm70_ld_a(sa, ar, kc, qa);
+#pragma unroll
+            for (u32 ni = 0u; ni < 8u; ni++) {
+                u32 qb[2];
+                sm70_ld_b(sb, b_row(ni) + r, kc, qb);
+                acc_q[ni].mma_qp(qa, qb);
+            }
+        }
+    } else {
+        (void)acc_q;
+        u32 qa[2][2][4];
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 kc = (ks << 4u) + (qp << 2u);
+            sm70_ld_a(sa, ar, kc, qa[ks][0]);
+            sm70_ld_a(sa, ar + 16u, kc, qa[ks][1]);
+        }
+#pragma unroll
+        for (u32 ni = 0u; ni < 8u; ni++) {
+            u32 br = b_row(ni) + r;
+            Sm70Acc t0, t1;
+            t0.zero(); t1.zero();
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ks++) {
+                u32 qb[2];
+                sm70_ld_b(sb, br, (ks << 4u) + (qp << 2u), qb);
+                t0.mma_qp(qa[ks][0], qb);
+                t1.mma_qp(qa[ks][1], qb);
+            }
+            t0.flush_add(acc[0][ni], lane);
+            t1.flush_add(acc[1][ni], lane);
+        }
     }
 }
 

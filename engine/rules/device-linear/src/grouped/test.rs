@@ -5,7 +5,6 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Backend, Knobs, Pins, Source, Tree};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_ffn;
-
 #[test]
 fn calib_cuda_entries() {
     let src = cuda_source();
@@ -27,7 +26,6 @@ fn calib_cuda_entries() {
         }
     }
 }
-
 #[test]
 fn calib_syrk_accuracy() {
     let mut rng = Noise(42);
@@ -38,7 +36,6 @@ fn calib_syrk_accuracy() {
         .collect();
     let (offsets, perm, counts) = sort_cpu(&ids, experts, 0);
     assert_eq!(counts.iter().sum::<i64>() as usize, rows * top_k);
-
     let tiles = (dim / tile) * (dim / tile + 1) / 2;
     let mut acc1 = vec![0.0f64; experts * tiles * tile * tile];
     syrk_tiles_cpu(&x, &perm, &offsets, dim, tile, top_k, &mut acc1);
@@ -76,14 +73,13 @@ fn calib_syrk_accuracy() {
         }
     }
 }
-
 fn moe_graph(fused: bool) -> Graph {
     picked_ffn(64, [256, 8, 6144, 2048], fused)
 }
-
 #[test]
 fn picked_bf16_selection() {
     let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
+    let nvfp4 = tessera_lower::form::named("nvfp4").unwrap();
     for (fused, act_form, out_form, want_entry) in [
         (false, BF16_FORM, BF16_FORM, "pbf16_gemm_bf16_bf16"),
         (true, BF16_FORM, BF16_FORM, "pbf16_gu_bf16_bf16"),
@@ -93,7 +89,11 @@ fn picked_bf16_selection() {
         (true, F32_FORM, BF16_FORM, "pbf16_gu_f32_bf16"),
     ] {
         let g = moe_graph(fused);
-        for (w_form, want_smem) in [(BF16_FORM, 41_472), (mxfp8, 45_568)] {
+        for (w_form, want_def, want_smem) in [
+            (BF16_FORM, None, 41_472),
+            (mxfp8, Some("PBF16_W_FORM 1"), 45_568),
+            (nvfp4, Some("PBF16_W_FORM 2"), 41_472),
+        ] {
             let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
             let tree = pinned_tree(&g, 16, pins, Knobs::default());
             let drafts =
@@ -101,7 +101,10 @@ fn picked_bf16_selection() {
             assert_eq!(drafts.len(), 4);
             let (src, entry) = fixed_source(&drafts[3]);
             assert_eq!(entry, want_entry);
-            assert_eq!(src.contains("PBF16_W_MXFP8 1"), w_form.name() == "mxfp8");
+            assert!(
+                want_def.is_none_or(|def| src.contains(def)),
+                "missing {want_def:?}"
+            );
             assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
             let load = drafts[3].kernel.load(0).expect("gemm_load");
             assert!(load.trip.loads > 0.0 && load.trip.width == 16.0);
@@ -125,7 +128,6 @@ fn fixed_source(draft: &tessera_lower::Draft) -> (&'static str, &'static str) {
     };
     (text[Backend::Cuda], entry)
 }
-
 #[test]
 fn picked_bf16_knobs() {
     let plain = moe_graph(false);

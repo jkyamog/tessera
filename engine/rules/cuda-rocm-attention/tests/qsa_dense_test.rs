@@ -160,7 +160,6 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
             DType::F32,
         ))
     });
-
     let (out, picked) = if s.sink_mode > 0 {
         let sink_p = if s.sink_mode == 1 {
             f32_port(&[Heads])
@@ -331,7 +330,7 @@ fn cuda_settings() -> Option<Settings> {
         &Device::guess(&settings),
     )
     .unwrap();
-    open(probe, &settings).unwrap().platform().bf16_tile()?;
+    open(probe, &settings).unwrap().platform().fp16_tile()?;
     Some(settings)
 }
 
@@ -451,7 +450,6 @@ fn qsa_dense_absorption() {
             .any(|s| s.kernel.name().contains("qsa") && s.kernel.name() != "fast_qsa_dense_attend"),
         "expected Op::Qsa preserved when picked is an output"
     );
-
     // Keep cached block_cache live across short/long and wide dims.
     let kept_sig = |p: &tessera_lower::Plan| {
         let mut s: Vec<_> = p
@@ -498,7 +496,6 @@ fn qsa_dense_declines() {
     )
     .unwrap();
     assert!(has_step(&p_2051, "fast_qsa_dense_attend"));
-
     let g_2052 = ragged_qsa_graph(RaggedSpec {
         ctx: 2052,
         rows: 2052,
@@ -523,7 +520,6 @@ fn qsa_dense_declines() {
     )
     .unwrap();
     assert!(!has_step(&p_exact, "fast_qsa_dense_attend"));
-
     // rows < min_rows (16) must decline.
     for rows in [1u64, 8] {
         let p_small = lower(
@@ -549,7 +545,6 @@ fn qsa_dense_declines() {
     )
     .unwrap();
     assert!(!has_step(&p_128, "fast_qsa_dense_attend"));
-
     // Mask::Bidirectional must decline.
     let g_bi = whole_qsa_graph(1, 64, 24, 2, Mask::Bidirectional, qsa_cfg(4, 128), false);
     let p_bi = lower(&g_bi, 0, &[(Seqs, 1), (Context, 64)], &dev_bf16).unwrap();
@@ -565,7 +560,6 @@ fn qsa_dense_declines() {
     )
     .unwrap();
     assert!(!has_step(&p_port, "fast_qsa_dense_attend"));
-
     // Non-ragged whole-sequence selects within `picks`, declines above.
     let g_whole_eq = whole_qsa_graph(1, 64, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
     let p_whole_eq = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev_bf16).unwrap();
@@ -574,18 +568,26 @@ fn qsa_dense_declines() {
     let g_whole_over = whole_qsa_graph(1, 132, 24, 2, Mask::Causal, qsa_cfg(4, 128), false);
     let p_whole_over = lower(&g_whole_over, 0, &[(Seqs, 1), (Context, 132)], &dev_bf16).unwrap();
     assert!(!has_step(&p_whole_over, "fast_qsa_dense_attend"));
-
-    // Pre-Ampere sm_75 without bf16_tile must decline and lower via fallback.
-    let mut dev75 = Device::default()
-        .on(cuda_platform_arch("sm_75"))
+    // Pre-Volta sm_61 declines while sm_70 and sm_75 select.
+    let mut dev61 = Device::default()
+        .on(cuda_platform_arch("sm_61"))
         .pinned(pins_with(BF16_FORM, FP8_FORM))
         .with_compute(Compute::Bf16);
-    dev75.kept = kept::DENSE;
-    let p75 = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev75).unwrap();
+    dev61.kept = kept::DENSE;
+    let p61 = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev61).unwrap();
     assert!(
-        !has_step(&p75, "fast_qsa_dense_attend"),
-        "sm_75 without bf16_tile must decline fast_qsa_dense_attend"
+        !has_step(&p61, "fast_qsa_dense_attend"),
+        "sm_61 without fp16_tile must decline fast_qsa_dense_attend"
     );
+    for arch in ["sm_70", "sm_75"] {
+        let mut dev = Device::default()
+            .on(cuda_platform_arch(arch))
+            .pinned(pins_with(BF16_FORM, FP8_FORM))
+            .with_compute(Compute::Bf16);
+        dev.kept = kept::DENSE;
+        let p = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev).unwrap();
+        assert!(has_step(&p, "fast_qsa_dense_attend"), "{arch} must select");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -709,7 +711,6 @@ fn qsa_dense_ragged() {
             }
         }
     }
-
     // Diverse GQA packing ratios at `rows=131`.
     let sl131 = vec![0u32; 131];
     let po131: Vec<u32> = (0..131).collect();
@@ -832,7 +833,6 @@ fn qsa_dense_prescale() {
     ];
     let mut store = Store::default();
     let want = run_kept(&g, std::slice::from_ref(&kn), &mut store, 0, &ins).unwrap();
-
     // Check mixed F32/BF16 and fully pinned BF16 parity.
     for &(io, tol) in &[(F32_FORM, 2.5e-2), (BF16_FORM, 2.5e-2)] {
         let dev = live_cuda_device(

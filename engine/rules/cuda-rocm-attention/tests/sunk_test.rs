@@ -104,7 +104,6 @@ fn sunk_graph(
     );
     m.finish([(Role::Logits, &out)])
 }
-
 #[test]
 fn rocm_sunk_selection() {
     assert!(!rocm_sunk_source().is_empty() && !cuda_sunk_source().is_empty());
@@ -154,7 +153,7 @@ fn run_sunk_parity(
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
-    if backend == Backend::Cuda && platform.bf16_tile().is_none() {
+    if backend == Backend::Cuda && platform.fp16_tile().is_none() {
         return;
     }
     let dev = Device::guess(&settings).on(platform);
@@ -391,15 +390,19 @@ fn cuda_sunk_selection() {
     assert_ne!(s_fp8.kernel.load_key(), s_fb.kernel.load_key());
     assert_eq!(s_fb.kernel.load_key(), s_ada.kernel.load_key());
 
-    // sm_75 lacks BF16 MMA tiles.
-    let plan75 = lower(
+    // sm_61 lacks FP16 tiles while sm_70 and sm_75 select.
+    let plan61 = lower(
         &g128,
         0,
         &sizes,
-        &cuda_dev(cuda_gpu("sm_75"), ex, BF16_FORM),
+        &cuda_dev(cuda_gpu("sm_61"), ex, BF16_FORM),
     )
     .unwrap();
-    assert!(plan75.steps.iter().all(|s| s.rule != r_cu));
+    assert!(plan61.steps.iter().all(|s| s.rule != r_cu));
+    for arch in ["sm_70", "sm_75"] {
+        let plan = lower(&g128, 0, &sizes, &cuda_dev(cuda_gpu(arch), ex, BF16_FORM)).unwrap();
+        assert!(plan.steps.iter().any(|s| s.rule == r_cu), "{arch}");
+    }
 
     // Distinct keys across all 4 I/O ABIs for d=128/256 FP8.
     let gb10 = cuda_gpu_named("sm_121", "NVIDIA GB10");

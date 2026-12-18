@@ -189,8 +189,13 @@ TESSERA_FN void cbf_n256_run(
         bool xok = hn && ((okm & 4u) != 0u) && (kn < k);
         float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), v1 = v0;
         cbf_ld8_cs(x, r0 + tr, k, kn, xok, v0, v1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        if (hn) *reinterpret_cast<uint4*>(&sm.k.sx[ns][tr][tsw]) = xok ? cbf_pk8(v0, v1) : make_uint4(0u, 0u, 0u, 0u);
+        cbf_mma_stage(sm.k.sx[st], sw, m_base, n_base, lane, acc);
+#else
         cbf_mma_stage(sm.k.sx[st], sw, m_base, n_base, lane, acc);
         if (hn) *reinterpret_cast<uint4*>(&sm.k.sx[ns][tr][tsw]) = xok ? cbf_pk8(v0, v1) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 #else
         cbf_mma_stage(sm.k.sx[st], sw, m_base, n_base, lane, acc);
 #endif

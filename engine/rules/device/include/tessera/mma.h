@@ -296,14 +296,26 @@ TESSERA_FN void sm70_swiz_mma(
 template <u32 KS_N, u32 NI, u32 KS>
 TESSERA_FN void sm70_swiz_mma(
     const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, float acc[NI][4][4]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane), wo = (qp & 1u) << 1u;
 #pragma unroll
     for (u32 ni = 0u; ni < NI; ni++) {
-        Sm70Acc t[1][4];
+        u32 ar = nb + (ni << 4u) + r, qa[KS_N][4];
 #pragma unroll
-        for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].zero();
-        sm70_swiz_mma<KS_N, 1u, KS>(sx, sw, mb, nb + (ni << 4u), lane, t);
+        for (u32 k = 0u; k < KS_N; k++) {
+            u32 ch = (k << 1u) | (qp >> 1u);
+            uint2 v0 = sm70_swiz_ld<KS>(sw, ar, ch, wo), v1 = sm70_swiz_ld<KS>(sw, ar + 8u, ch, wo);
+            qa[k][0] = v0.x; qa[k][1] = v0.y; qa[k][2] = v1.x; qa[k][3] = v1.y;
+        }
 #pragma unroll
-        for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].flush_add(acc[ni][mi], lane);
+        for (u32 mi = 0u; mi < 4u; mi++) {
+            Sm70Acc t; t.zero(); u32 br = mb + (mi << 3u) + r;
+#pragma unroll
+            for (u32 k = 0u; k < KS_N; k++) {
+                uint2 v = sm70_swiz_ld<KS>(sx, br, (k << 1u) | (qp >> 1u), wo);
+                u32 qb[2] = {v.x, v.y}; t.mma_qp(qa[k], qb);
+            }
+            t.flush_add(acc[ni][mi], lane);
+        }
     }
 }
 
@@ -477,20 +489,14 @@ TESSERA_FN void sm70_bf_tile(
         u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
         if constexpr (X_BF) {
             const u16* xp = static_cast<const u16*>(x);
-            xb[0] = (x0 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr) * k + kk)
-                                : make_uint4(0u, 0u, 0u, 0u);
-            xb[1] = (x1 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr + 32u) * k + kk)
-                                : make_uint4(0u, 0u, 0u, 0u);
+            xb[0] = (x0 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr) * k + kk) : make_uint4(0u, 0u, 0u, 0u);
+            xb[1] = (x1 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr + 32u) * k + kk) : make_uint4(0u, 0u, 0u, 0u);
         } else {
             const float* xp = static_cast<const float*>(x);
-            if (x0 && kok) {
-                const float* p = xp + u64(r0 + tr) * k + kk;
-                xv[0] = *reinterpret_cast<const float4*>(p); xv[1] = *reinterpret_cast<const float4*>(p + 4u);
-            } else { xv[0] = xv[1] = make_float4(0.f, 0.f, 0.f, 0.f); }
-            if (x1 && kok) {
-                const float* p = xp + u64(r0 + tr + 32u) * k + kk;
-                xv[2] = *reinterpret_cast<const float4*>(p); xv[3] = *reinterpret_cast<const float4*>(p + 4u);
-            } else { xv[2] = xv[3] = make_float4(0.f, 0.f, 0.f, 0.f); }
+            if (x0 && kok) { const float* p = xp + u64(r0 + tr) * k + kk; xv[0] = *reinterpret_cast<const float4*>(p); xv[1] = *reinterpret_cast<const float4*>(p + 4u); }
+            else { xv[0] = xv[1] = make_float4(0.f, 0.f, 0.f, 0.f); }
+            if (x1 && kok) { const float* p = xp + u64(r0 + tr + 32u) * k + kk; xv[2] = *reinterpret_cast<const float4*>(p); xv[3] = *reinterpret_cast<const float4*>(p + 4u); }
+            else { xv[2] = xv[3] = make_float4(0.f, 0.f, 0.f, 0.f); }
         }
     };
     auto st_x = [&](u32 st, const float4 xv[4], const uint4 xb[2]) {
@@ -498,20 +504,11 @@ TESSERA_FN void sm70_bf_tile(
             *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = bf16x8_to_f16x8(xb[0]);
             *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = bf16x8_to_f16x8(xb[1]);
         } else {
-            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(
-                prim::to_fp16x2(xv[0].x, xv[0].y), prim::to_fp16x2(xv[0].z, xv[0].w),
-                prim::to_fp16x2(xv[1].x, xv[1].y), prim::to_fp16x2(xv[1].z, xv[1].w));
-            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = make_uint4(
-                prim::to_fp16x2(xv[2].x, xv[2].y), prim::to_fp16x2(xv[2].z, xv[2].w),
-                prim::to_fp16x2(xv[3].x, xv[3].y), prim::to_fp16x2(xv[3].z, xv[3].w));
+            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(prim::to_fp16x2(xv[0].x, xv[0].y), prim::to_fp16x2(xv[0].z, xv[0].w), prim::to_fp16x2(xv[1].x, xv[1].y), prim::to_fp16x2(xv[1].z, xv[1].w));
+            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = make_uint4(prim::to_fp16x2(xv[2].x, xv[2].y), prim::to_fp16x2(xv[2].z, xv[2].w), prim::to_fp16x2(xv[3].x, xv[3].y), prim::to_fp16x2(xv[3].z, xv[3].w));
         }
     };
-    if (s0 < s1) {
-        uint4 wv[NW]; float4 xv[4]; uint4 xb[2];
-        ld_w(s0, wv); ld_x(s0, xv, xb);
-        st_w(0u, wv); st_x(0u, xv, xb);
-        prim::block_sync();
-    }
+    if (s0 < s1) { uint4 wv[NW]; float4 xv[4]; uint4 xb[2]; ld_w(s0, wv); ld_x(s0, xv, xb); st_w(0u, wv); st_x(0u, xv, xb); prim::block_sync(); }
     for (u32 s = s0; s < s1; s++) {
         u32 st = (s - s0) & 1u, nxt = st ^ 1u; bool hn = s + 1u < s1;
         uint4 wv[NW]; float4 xv[4]; uint4 xb[2];

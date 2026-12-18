@@ -123,7 +123,11 @@ TESSERA_FN void hc_st_out8(void* p, u64 off, bool bf16, float4 a, float4 b) {
 }
 
 TESSERA_FN u32 hc_swiz(u32 row, u32 c8, u32 mask) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     return (c8 ^ ((mask == 3u) ? ((row >> 1u) & 3u) : (row & mask))) << 2u;
+#else
+    return (c8 ^ (row & mask)) << 2u;
+#endif
 }
 
 template <u32 KS_N, u32 NI, u32 KSTRIDE, u32 MASK>
@@ -380,16 +384,24 @@ TESSERA_FN void hc_up_mix_body(
                 xv10 = *reinterpret_cast<const float4*>(xp);
                 xv11 = *reinterpret_cast<const float4*>(xp + 4u);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            if (has_nxt) {
+                hc_write_pack_pair(
+                    sm.k.sx[nxt], tr, tsw, kn_ok && x_ok0, kn_ok && x_ok1, xv00, xv01, xv10, xv11);
+            }
+#endif
         }
 
         hc_mma_tile<4u, 2u, 32u, 7u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
 
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700)
         if constexpr (!DOWN_BF16) {
             if (has_nxt) {
                 hc_write_pack_pair(
                     sm.k.sx[nxt], tr, tsw, kn_ok && x_ok0, kn_ok && x_ok1, xv00, xv01, xv10, xv11);
             }
         }
+#endif
         if (has_nxt) prim::block_sync();
     }
 
@@ -785,11 +797,8 @@ TESSERA_FN void hc_up_mix_dec_body(
     } else
 #endif
     {
-#if defined(TESSERA_CUDA)
-        constexpr u32 WJ = 4u;
-#else
-        constexpr u32 WJ = 1u;
-#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        constexpr u32 WJ = (MR >= 8u) ? 2u : 4u;
         for (u32 kb = 0u; kb < k; kb += WJ * 64u) {
             uint4 wv[WJ];
             u32 ks[WJ];
@@ -814,6 +823,23 @@ TESSERA_FN void hc_up_mix_dec_body(
                 }
             }
         }
+#else
+        for (u32 kb = 0u; kb < k; kb += 64u) {
+            u32 kk = kb + (s << 3u);
+            if (kk < k) {
+                float4 w0, w1;
+                prim::unpack_bf16x8(hc_ld_u4_cs(wp + kk), w0, w1);
+#pragma unroll
+                for (u32 r = 0u; r < MR; r++) {
+                    if (r < m) {
+                        float4 x0, x1;
+                        hc_ld_down8<DOWN_BF16>(down_p, u64(r) * u64(k) + u64(kk), x0, x1);
+                        acc[r] = hc_dot8(x0, x1, w0, w1, acc[r]);
+                    }
+                }
+            }
+        }
+#endif
     }
 
 #pragma unroll

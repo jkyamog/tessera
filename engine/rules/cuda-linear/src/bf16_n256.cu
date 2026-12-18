@@ -48,6 +48,9 @@ static_assert(sizeof(cbf_smem) == 73728u, "cbf_smem 3-stage size");
 #endif
 TESSERA_FN void cbf_mma_stage(
     const u32 (*sx)[16], const u32 (*sw)[16], u32 m_base, u32 n_base, u32 lane, float acc[4][4][4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    mma::sm70_swiz_mma<2u, 4u, 16u>(sx, sw, m_base, n_base, lane, acc);
+#else
     u32 lar = lane & 15u, lah = lane >> 4u, lbr = (lah << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
 #pragma unroll
     for (u32 kk = 0u; kk < 2u; kk++) {
@@ -72,6 +75,7 @@ TESSERA_FN void cbf_mma_stage(
             if (ni < 3u) { a_cur[0] = a_nxt[0]; a_cur[1] = a_nxt[1]; a_cur[2] = a_nxt[2]; a_cur[3] = a_nxt[3]; }
         }
     }
+#endif
 }
 #if !defined(X_BF16)
 TESSERA_FN uint4 cbf_pk8(float4 a, float4 b) {

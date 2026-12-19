@@ -268,6 +268,17 @@ static __device__ __forceinline__ float gqa_f32_dot8(
          + q[4] * k1.x + q[5] * k1.y + q[6] * k1.z + q[7] * k1.w;
 }
 
+static __device__ __forceinline__ void gqa_f32_score(
+    const float qa[8], const float qb[8], float4 k0, float4 k1, bool has_b,
+    u32 lane, u32 t, float scale, float& my_sc_a, float& my_sc_b) {
+    float da = gqa_f32_warp_sum(gqa_f32_dot8(qa, k0, k1));
+    if (lane == t) my_sc_a = da * scale;
+    if (has_b) {
+        float db = gqa_f32_warp_sum(gqa_f32_dot8(qb, k0, k1));
+        if (lane == t) my_sc_b = db * scale;
+    }
+}
+
 #if GQA256_F32_FP8_PREDECODE
 static __device__ __forceinline__ uint4 gqa_f32_ld_fp8(
     const void* dev, const void* host, const u32* pt, u32 slot, u32 kv_head, u32 kv_heads,
@@ -440,17 +451,46 @@ static __device__ __forceinline__ void gqa256_f32_body(
     u32 tk = (KV_FMT == 2u) ? (tid >> 5u) : (tid >> 4u);
     u32 chunk = (KV_FMT == 2u) ? (tid & 31u) : (tid & 15u);
     u32 j_cur = gqa_f32_pick(ids, row, picks, from, to, p_cur + tk, p_end);
-    if constexpr (KV_FMT == 0u && GQA256_F32_FP8_PREDECODE != 0) {
+    constexpr bool PREDECODE = (KV_FMT == 0u && GQA256_F32_FP8_PREDECODE != 0);
 #if GQA256_F32_FP8_PREDECODE
-        uint4 k_raw = gqa_f32_ld_fp8(
+    uint4 k_raw = make_uint4(0u, 0u, 0u, 0u);
+#endif
+    if constexpr (PREDECODE) {
+#if GQA256_F32_FP8_PREDECODE
+        k_raw = gqa_f32_ld_fp8(
             k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk);
-        while (p_cur < p_end) {
+#endif
+    } else {
+#if GQA256_F32_FP8_PREDECODE
+        (void)k_raw;
+#endif
+        gqa_f32_stage<KV_FMT>(k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk, sm.k[tk]);
+        gqa_f32_cp_commit();
+    }
+    while (p_cur < p_end) {
+#if GQA256_F32_FP8_PREDECODE
+        uint4 v_raw = make_uint4(0u, 0u, 0u, 0u);
+#endif
+        if constexpr (PREDECODE) {
+#if GQA256_F32_FP8_PREDECODE
             gqa_f32_unpack_fp8_row(sm.buf[tk], chunk, k_raw);
             prim::block_sync();
-            uint4 v_raw = gqa_f32_ld_fp8(
+            v_raw = gqa_f32_ld_fp8(
                 v_ptr, v_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk);
-            float my_sc_a = attn_neg_inf(), my_sc_b = attn_neg_inf();
-            if (has_a) {
+#endif
+        } else {
+#if GQA256_F32_FP8_PREDECODE
+            (void)v_raw;
+#endif
+            gqa_f32_stage<KV_FMT>(v_ptr, v_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk, sm.v[tk]);
+            gqa_f32_cp_commit();
+            gqa_f32_cp_wait1();
+            prim::block_sync();
+        }
+        float my_sc_a = attn_neg_inf(), my_sc_b = attn_neg_inf();
+        if (has_a) {
+            if constexpr (PREDECODE) {
+#if GQA256_F32_FP8_PREDECODE
 #pragma unroll 1
                 for (u32 t0 = 0u; t0 < 16u; t0 += 4u) {
                     u32 gmask = (vmask >> t0) & 0xFu;
@@ -472,49 +512,89 @@ static __device__ __forceinline__ void gqa256_f32_body(
                             u32 t = t0 + s;
                             float4 k0 = *reinterpret_cast<const float4*>(sm.buf[t] + d0);
                             float4 k1 = *reinterpret_cast<const float4*>(sm.buf[t] + d1);
-                            float da = gqa_f32_warp_sum(gqa_f32_dot8(qa, k0, k1));
-                            if (lane == t) my_sc_a = da * scale;
-                            if (has_b) {
-                                float db = gqa_f32_warp_sum(gqa_f32_dot8(qb, k0, k1));
-                                if (lane == t) my_sc_b = db * scale;
-                            }
+                            gqa_f32_score(qa, qb, k0, k1, has_b, lane, t, scale, my_sc_a, my_sc_b);
                         }
                     }
                 }
-            }
-            bool valid_lane = (lane < TK) && (((vmask >> lane) & 1u) != 0u);
-            float old_sa = 1.0f, old_sb = 1.0f, my_wa = 0.0f, my_wb = 0.0f;
-            if (has_a) my_wa = gqa_f32_tile_softmax(my_sc_a, valid_lane, ma, la, hit_a, old_sa);
-            if (has_b) my_wb = gqa_f32_tile_softmax(my_sc_b, valid_lane, mb, lb, hit_b, old_sb);
-            u32 p_next = p_cur + TK;
-            if (p_next < p_end && tid < 32u) {
-                bool nok = (tid < TK) && (gqa_f32_pick(ids, row, picks, from, to, p_next + tid, p_end) != 0xFFFFFFFFu);
-                u32 nmask = __ballot_sync(0xFFFFFFFFu, nok);
-                if (tid == 0u) sm.valid_mask = nmask;
-            }
-            prim::block_sync();
-            u32 next_mask = (p_next < p_end) ? sm.valid_mask : 0u;
-            gqa_f32_unpack_fp8_row(sm.buf[tk], chunk, v_raw);
-            prim::block_sync();
-            while (p_next < p_end && next_mask == 0u) {
-                p_next += TK;
-                if (p_next >= p_end) break;
-                next_mask = gqa_f32_probe_mask<TK>(ids, row, picks, from, to, p_next, p_end, tid, sm.valid_mask);
-            }
-            if (p_next < p_end) {
-                j_cur = gqa_f32_pick(ids, row, picks, from, to, p_next + tk, p_end);
-                k_raw = gqa_f32_ld_fp8(
-                    k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk);
-            }
-            if (has_a) {
-                gqa_f32_rescale8<0u>(oa, scaled_a, old_sa);
-                if (has_b) gqa_f32_rescale8<0u>(ob, scaled_b, old_sb);
+#endif
+            } else {
 #pragma unroll 1
                 for (u32 t = 0u; t < TK; t++) {
                     if (((vmask >> t) & 1u) == 0u) continue;
-                    float wa = __shfl_sync(0xFFFFFFFFu, my_wa, t);
-                    float4 v0 = *reinterpret_cast<const float4*>(sm.buf[t] + d0);
-                    float4 v1 = *reinterpret_cast<const float4*>(sm.buf[t] + d1);
+                    float4 k0, k1;
+                    gqa_f32_load_vec<KV_FMT>(sm.k[t], d0, d1, k0, k1);
+                    gqa_f32_score(qa, qb, k0, k1, has_b, lane, t, scale, my_sc_a, my_sc_b);
+                }
+            }
+        }
+        bool valid_lane = (lane < TK) && (((vmask >> lane) & 1u) != 0u);
+        float old_sa = 1.0f, old_sb = 1.0f, my_wa = 0.0f, my_wb = 0.0f;
+        if (has_a) my_wa = gqa_f32_tile_softmax(my_sc_a, valid_lane, ma, la, hit_a, old_sa);
+        if (has_b) my_wb = gqa_f32_tile_softmax(my_sc_b, valid_lane, mb, lb, hit_b, old_sb);
+        u32 p_next = p_cur + TK;
+        if (p_next < p_end && tid < 32u) {
+            bool nok = (tid < TK) && (gqa_f32_pick(ids, row, picks, from, to, p_next + tid, p_end) != 0xFFFFFFFFu);
+            u32 nmask = __ballot_sync(0xFFFFFFFFu, nok);
+            if (tid == 0u) sm.valid_mask = nmask;
+        }
+        if constexpr (!PREDECODE) gqa_f32_cp_wait0();
+        prim::block_sync();
+        u32 next_mask = (p_next < p_end) ? sm.valid_mask : 0u;
+        if constexpr (PREDECODE) {
+#if GQA256_F32_FP8_PREDECODE
+            gqa_f32_unpack_fp8_row(sm.buf[tk], chunk, v_raw);
+            prim::block_sync();
+#endif
+        }
+        while (p_next < p_end && next_mask == 0u) {
+            p_next += TK;
+            if (p_next >= p_end) break;
+            next_mask = gqa_f32_probe_mask<TK>(ids, row, picks, from, to, p_next, p_end, tid, sm.valid_mask);
+        }
+        if (p_next < p_end) {
+            j_cur = gqa_f32_pick(ids, row, picks, from, to, p_next + tk, p_end);
+            if constexpr (PREDECODE) {
+#if GQA256_F32_FP8_PREDECODE
+                k_raw = gqa_f32_ld_fp8(
+                    k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk);
+#endif
+            } else {
+                gqa_f32_stage<KV_FMT>(k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk, sm.k[tk]);
+                gqa_f32_cp_commit();
+            }
+        }
+        if (has_a) {
+            gqa_f32_rescale8<KV_FMT>(oa, scaled_a, old_sa);
+            if (has_b) gqa_f32_rescale8<KV_FMT>(ob, scaled_b, old_sb);
+#pragma unroll 1
+            for (u32 t = 0u; t < TK; t++) {
+                if (((vmask >> t) & 1u) == 0u) continue;
+                float wa = __shfl_sync(0xFFFFFFFFu, my_wa, t);
+                float4 v0, v1;
+                if constexpr (PREDECODE) {
+#if GQA256_F32_FP8_PREDECODE
+                    v0 = *reinterpret_cast<const float4*>(sm.buf[t] + d0);
+                    v1 = *reinterpret_cast<const float4*>(sm.buf[t] + d1);
+#endif
+                } else {
+                    gqa_f32_load_vec<KV_FMT>(sm.v[t], d0, d1, v0, v1);
+                }
+                if constexpr (KV_FMT != 0u) {
+                    bool huge = gqa_f32_any_huge(v0, v1);
+                    if (huge || scaled_a != 0u) {
+                        gqa_f32_acc8(oa, scaled_a, wa, v0, v1);
+                    } else {
+                        gqa_f32_muladd8(oa, wa, v0, v1);
+                    }
+                    if (has_b) {
+                        float wb = __shfl_sync(0xFFFFFFFFu, my_wb, t);
+                        if (huge || scaled_b != 0u) {
+                            gqa_f32_acc8(ob, scaled_b, wb, v0, v1);
+                        } else {
+                            gqa_f32_muladd8(ob, wb, v0, v1);
+                        }
+                    }
+                } else {
                     gqa_f32_muladd8(oa, wa, v0, v1);
                     if (has_b) {
                         float wb = __shfl_sync(0xFFFFFFFFu, my_wb, t);
@@ -522,94 +602,10 @@ static __device__ __forceinline__ void gqa256_f32_body(
                     }
                 }
             }
-            if (p_next < p_end) prim::block_sync();
-            p_cur = p_next;
-            vmask = next_mask;
         }
-#endif
-    } else {
-        gqa_f32_stage<KV_FMT>(k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk, sm.k[tk]);
-        gqa_f32_cp_commit();
-        while (p_cur < p_end) {
-            gqa_f32_stage<KV_FMT>(v_ptr, v_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk, sm.v[tk]);
-            gqa_f32_cp_commit();
-            gqa_f32_cp_wait1();
-            prim::block_sync();
-            float my_sc_a = attn_neg_inf(), my_sc_b = attn_neg_inf();
-            if (has_a) {
-#pragma unroll 1
-                for (u32 t = 0u; t < TK; t++) {
-                    if (((vmask >> t) & 1u) == 0u) continue;
-                    float4 k0, k1;
-                    gqa_f32_load_vec<KV_FMT>(sm.k[t], d0, d1, k0, k1);
-                    float da = gqa_f32_warp_sum(gqa_f32_dot8(qa, k0, k1));
-                    if (lane == t) my_sc_a = da * scale;
-                    if (has_b) {
-                        float db = gqa_f32_warp_sum(gqa_f32_dot8(qb, k0, k1));
-                        if (lane == t) my_sc_b = db * scale;
-                    }
-                }
-            }
-            bool valid_lane = (lane < TK) && (((vmask >> lane) & 1u) != 0u);
-            float old_sa = 1.0f, old_sb = 1.0f, my_wa = 0.0f, my_wb = 0.0f;
-            if (has_a) my_wa = gqa_f32_tile_softmax(my_sc_a, valid_lane, ma, la, hit_a, old_sa);
-            if (has_b) my_wb = gqa_f32_tile_softmax(my_sc_b, valid_lane, mb, lb, hit_b, old_sb);
-            u32 p_next = p_cur + TK;
-            if (p_next < p_end && tid < 32u) {
-                bool nok = (tid < TK) && (gqa_f32_pick(ids, row, picks, from, to, p_next + tid, p_end) != 0xFFFFFFFFu);
-                u32 nmask = __ballot_sync(0xFFFFFFFFu, nok);
-                if (tid == 0u) sm.valid_mask = nmask;
-            }
-            gqa_f32_cp_wait0();
-            prim::block_sync();
-            u32 next_mask = (p_next < p_end) ? sm.valid_mask : 0u;
-            while (p_next < p_end && next_mask == 0u) {
-                p_next += TK;
-                if (p_next >= p_end) break;
-                next_mask = gqa_f32_probe_mask<TK>(ids, row, picks, from, to, p_next, p_end, tid, sm.valid_mask);
-            }
-            if (p_next < p_end) {
-                j_cur = gqa_f32_pick(ids, row, picks, from, to, p_next + tk, p_end);
-                gqa_f32_stage<KV_FMT>(k_ptr, k_host, page_table, slot, kv_head, kv_heads, j_cur, context, page_shift, chunk, sm.k[tk]);
-                gqa_f32_cp_commit();
-            }
-            if (has_a) {
-                gqa_f32_rescale8<KV_FMT>(oa, scaled_a, old_sa);
-                if (has_b) gqa_f32_rescale8<KV_FMT>(ob, scaled_b, old_sb);
-#pragma unroll 1
-                for (u32 t = 0u; t < TK; t++) {
-                    if (((vmask >> t) & 1u) == 0u) continue;
-                    float wa = __shfl_sync(0xFFFFFFFFu, my_wa, t);
-                    float4 v0, v1;
-                    gqa_f32_load_vec<KV_FMT>(sm.v[t], d0, d1, v0, v1);
-                    if constexpr (KV_FMT != 0u) {
-                        bool huge = gqa_f32_any_huge(v0, v1);
-                        if (huge || scaled_a != 0u) {
-                            gqa_f32_acc8(oa, scaled_a, wa, v0, v1);
-                        } else {
-                            gqa_f32_muladd8(oa, wa, v0, v1);
-                        }
-                        if (has_b) {
-                            float wb = __shfl_sync(0xFFFFFFFFu, my_wb, t);
-                            if (huge || scaled_b != 0u) {
-                                gqa_f32_acc8(ob, scaled_b, wb, v0, v1);
-                            } else {
-                                gqa_f32_muladd8(ob, wb, v0, v1);
-                            }
-                        }
-                    } else {
-                        gqa_f32_muladd8(oa, wa, v0, v1);
-                        if (has_b) {
-                            float wb = __shfl_sync(0xFFFFFFFFu, my_wb, t);
-                            gqa_f32_muladd8(ob, wb, v0, v1);
-                        }
-                    }
-                }
-            }
-            if (p_next < p_end) prim::block_sync();
-            p_cur = p_next;
-            vmask = next_mask;
-        }
+        if (p_next < p_end) prim::block_sync();
+        p_cur = p_next;
+        vmask = next_mask;
     }
     if (has_a) gqa_f32_store_head(out, oa, scaled_a, ma, la, hit_a, row, heads, h0 + warp, d0, d1);
     if (has_b) gqa_f32_store_head(out, ob, scaled_b, mb, lb, hit_b, row, heads, h0 + warp + 8u, d0, d1);

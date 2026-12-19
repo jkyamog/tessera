@@ -270,6 +270,11 @@ TESSERA_FN uint2 sm70_swiz_ld(const u32 (*s)[KS], u32 r, u32 ch, u32 wo) {
 }
 
 // Volta direct-load MMA stage for swizzled bf16 tiles.
+template <u32 KS>
+TESSERA_FN void sm70_swiz_a(const u32 (*s)[KS], u32 r, u32 ch, u32 wo, u32 qa[4]) {
+    uint2 v0 = sm70_swiz_ld<KS>(s, r, ch, wo), v1 = sm70_swiz_ld<KS>(s, r + 8u, ch, wo);
+    qa[0] = v0.x; qa[1] = v0.y; qa[2] = v1.x; qa[3] = v1.y;
+}
 template <u32 KS_N, u32 NI, u32 KS>
 TESSERA_FN void sm70_swiz_mma(
     const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, Sm70Acc acc[NI][4]) {
@@ -284,15 +289,23 @@ TESSERA_FN void sm70_swiz_mma(
         }
 #pragma unroll
         for (u32 ni = 0u; ni < NI; ni++) {
-            u32 ar = nb + (ni << 4u) + r;
-            uint2 v0 = sm70_swiz_ld<KS>(sw, ar, ch, wo), v1 = sm70_swiz_ld<KS>(sw, ar + 8u, ch, wo);
-            u32 qa[4] = {v0.x, v0.y, v1.x, v1.y};
+            u32 qa[4]; sm70_swiz_a<KS>(sw, nb + (ni << 4u) + r, ch, wo, qa);
 #pragma unroll
             for (u32 mi = 0u; mi < 4u; mi++) acc[ni][mi].mma_qp(qa, qb[mi]);
         }
     }
 }
-
+template <u32 KS_N, u32 KS>
+TESSERA_FN void sm70_swiz_row(
+    const u32 (*sx)[KS], const u32 qa[KS_N][4], u32 br, u32 qp, u32 wo, u32 lane, float acc[4]) {
+    Sm70Acc t; t.zero();
+#pragma unroll
+    for (u32 k = 0u; k < KS_N; k++) {
+        uint2 v = sm70_swiz_ld<KS>(sx, br, (k << 1u) | (qp >> 1u), wo);
+        u32 qb[2] = {v.x, v.y}; t.mma_qp(qa[k], qb);
+    }
+    t.flush_add(acc, lane);
+}
 template <u32 KS_N, u32 NI, u32 KS>
 TESSERA_FN void sm70_swiz_mma(
     const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, float acc[NI][4][4]) {
@@ -301,21 +314,9 @@ TESSERA_FN void sm70_swiz_mma(
     for (u32 ni = 0u; ni < NI; ni++) {
         u32 ar = nb + (ni << 4u) + r, qa[KS_N][4];
 #pragma unroll
-        for (u32 k = 0u; k < KS_N; k++) {
-            u32 ch = (k << 1u) | (qp >> 1u);
-            uint2 v0 = sm70_swiz_ld<KS>(sw, ar, ch, wo), v1 = sm70_swiz_ld<KS>(sw, ar + 8u, ch, wo);
-            qa[k][0] = v0.x; qa[k][1] = v0.y; qa[k][2] = v1.x; qa[k][3] = v1.y;
-        }
+        for (u32 k = 0u; k < KS_N; k++) sm70_swiz_a<KS>(sw, ar, (k << 1u) | (qp >> 1u), wo, qa[k]);
 #pragma unroll
-        for (u32 mi = 0u; mi < 4u; mi++) {
-            Sm70Acc t; t.zero(); u32 br = mb + (mi << 3u) + r;
-#pragma unroll
-            for (u32 k = 0u; k < KS_N; k++) {
-                uint2 v = sm70_swiz_ld<KS>(sx, br, (k << 1u) | (qp >> 1u), wo);
-                u32 qb[2] = {v.x, v.y}; t.mma_qp(qa[k], qb);
-            }
-            t.flush_add(acc[ni][mi], lane);
-        }
+        for (u32 mi = 0u; mi < 4u; mi++) sm70_swiz_row<KS_N, KS>(sx, qa, mb + (mi << 3u) + r, qp, wo, lane, acc[ni][mi]);
     }
 }
 

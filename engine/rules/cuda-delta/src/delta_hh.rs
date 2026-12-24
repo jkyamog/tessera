@@ -50,6 +50,7 @@ tessera_lower::knob_table! {
     // First-row reduction needs 1, 2 or 4 warps.
     cdh_threads = 128, knob 32..=128;
     cdh_n16_threads = 64, knob 32..=64;
+    dec_narrow = 1, chip "sm_70";
     dec_narrow = 1, chip "sm_120";
     dec_narrow = 1, chip "sm_121";
 }
@@ -628,6 +629,13 @@ fn wy_rec_launches(k: &CudaDeltaHhWyRec, step: &Step) -> Vec<Launch> {
 }
 
 fn wy_auto_v8(site: &sites::Delta, chip: &str) -> bool {
+    if chip == "sm_70" {
+        let tiles = site.width.div_ceil(16);
+        return site.width.div_ceil(8) > tiles
+            && Platform::preset("cuda", chip).is_some_and(|p| {
+                site.seqs.saturating_mul(site.heads).saturating_mul(tiles) < p.units
+            });
+    }
     if site.seqs != 1 {
         return false;
     }

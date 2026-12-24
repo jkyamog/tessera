@@ -464,7 +464,7 @@ fn cuda_hh_wy_prefill() {
     );
     assert_eq!(
         ents(&g, 256, &dev.clone().on(cuda_plat("sm_70", 96))),
-        vec![scan, prep, wy]
+        vec![scan, prep, wy8]
     );
     // On sm_121, TP=1 uses v16 and TP=2 single-seq uses v8.
     let (g_tp1, g_tp2) = (
@@ -601,9 +601,14 @@ fn cuda_hh_wy_prefill() {
         };
         let plan = |r, dev: &Device| lower(&graph, 0, &[(Rows, r)], dev).unwrap();
         let pf = plan(257, &device);
+        let want_wy = if device.platform.arch == "sm_70" {
+            wy8
+        } else {
+            wy
+        };
         assert_eq!(
             pf.steps.iter().map(step_entry).collect::<Vec<_>>(),
-            vec![scan, prep, wy]
+            vec![scan, prep, want_wy]
         );
         let mut fast = open(pf, &settings).unwrap();
         let reference = tuned(&device, &off);
@@ -901,7 +906,8 @@ fn cuda_hh_narrow_lowering() {
     chk(&g, 1, &sm90, "cuda_delta_hh_one128", 128, 4);
     chk(&g, 4, &sm90, "cuda_delta_hh_dec128", 128, 4);
     chk(&g, 32, &wide90, "cuda_delta_hh_wide128", 128, 4);
-    for dev in [&sm120, &sm121] {
+    let sm70 = sm90.clone().on(cuda_plat("sm_70", 96));
+    for dev in [&sm70, &sm120, &sm121] {
         let wide = tuned(dev, &wide);
         chk(&g, 1, dev, "cuda_delta_hh_one128_n16", 64, 16);
         chk(&g, 4, dev, "cuda_delta_hh_dec128_n16", 64, 16);

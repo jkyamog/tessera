@@ -8,7 +8,7 @@ using namespace tessera;
 #endif
 #ifdef R2_DN_SPLIT_N
 static_assert(R2_THREADS == 256 && (R2_DN_SPLIT_N == 2 || R2_DN_SPLIT_N == 4 || R2_DN_SPLIT_N == 8));
-static_assert(R2_ONLY_K2 == 6 && R2_ONLY_BOOK == trellis::BOOK_PMUL1X_F16);
+static_assert((R2_ONLY_K2 == 4 || R2_ONLY_K2 == 6) && R2_ONLY_BOOK == trellis::BOOK_PMUL1X_F16);
 #endif
 #ifndef R2_DEC_K2_BLK
 #define R2_DEC_K2_BLK 4
@@ -352,7 +352,7 @@ static __device__ __forceinline__ void r2_up_body(
         if (k_start < k_end) {
             u64 local = input_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u));
             if constexpr ((K2 == 4u && BOOK == trellis::BOOK_MUL1) ||
-                          (R2_K2_BATCH && K2 == 6u && BOOK == trellis::BOOK_PMUL1X_F16)) {
+                          (R2_K2_BATCH && R2_UP1_K2_OK(K2) && BOOK == trellis::BOOK_PMUL1X_F16)) {
                 u32 bm = r2_bm_eff(flags, nr), bwords = bm << 6u, u_stride = bm << 3u;
                 u32 chunk = min(8u, BTAB_W / bwords), nw[trellis::blk_regs<K2>], wbuf = 0u;
                 u32 blane = (lane < (nr << 2u)) ? lane : 0u;
@@ -885,13 +885,15 @@ template <bool DUAL, u32 BTAB_W = 1024u, u32 WT_BUFS = 2u> struct r2_dec_dn_run 
 
 #if defined(R2_DN_SPLIT_N)
 // Each warp reduces 16 columns over all K.
+template <u32 K2>
 static __device__ __forceinline__ void r2_dn_prefetch(
     const u8* gb, u32 lane, u64 pol, u32 words[8]) {
+    constexpr u32 TB = 16u * K2, LW = 4u * K2;
 #pragma unroll
     for (u32 u = 0; u < 8; ++u) {
         words[u] = 0;
-        if (lane < 24u) {
-            const u8* p = gb + u * 8u * 96u + lane * 4u;
+        if (lane < LW) {
+            const u8* p = gb + u * 8u * TB + lane * 4u;
 #if R2_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                          : "=r"(words[u]) : "l"(p), "l"(pol));
@@ -904,9 +906,9 @@ static __device__ __forceinline__ void r2_dn_prefetch(
 }
 
 extern "C" __global__ __launch_bounds__(R2_THREADS / R2_DN_SPLIT_N, R2_DEC_K2_GEN_BLK)
-void R2_ENTRY(r2c_dec_dn_split_k3)(float* part, u32* cnt, R2_DEC_DN_ARGS) {
+void R2_ENTRY(R2_DN_SPLIT_SYM)(float* part, u32* cnt, R2_DEC_DN_ARGS) {
     TESSERA_PDL();
-    constexpr u32 split = R2_DN_SPLIT_N, book = trellis::BOOK_PMUL1X_F16;
+    constexpr u32 K2 = R2_ONLY_K2, TB = 16u * K2, split = R2_DN_SPLIT_N, book = trellis::BOOK_PMUL1X_F16;
     u32 slot = blockIdx.y, ob = blockIdx.x / split, tid = threadIdx.x, lane = tid & 31u;
     u32 j = (blockIdx.x % split) * (8u / split) + (tid >> 5u);
     u32 raw = meta[slot];
@@ -916,16 +918,16 @@ void R2_ENTRY(r2c_dec_dn_split_k3)(float* part, u32* cnt, R2_DEC_DN_ARGS) {
     }
     u32 b = raw - first, ek;
     if (blockIdx.x == 0u && tid == 0u) trellis::note_hit(down_w, b);
-    const u8* mat = r2_mat(down_w, out_dim, ffn, 6u, b, ek);
+    const u8* mat = r2_mat(down_w, out_dim, ffn, K2, b, ek);
     bool input_side = (trellis::word(down_w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
-    const u8* gb = r2_ob_ptr(mat, ob, ffn, input_side, 96u) + j * 96u;
-    u64 stride = (input_side ? u64(out_dim >> 1u) : 64ull) * 96u;
+    const u8* gb = r2_ob_ptr(mat, ob, ffn, input_side, TB) + j * TB;
+    u64 stride = (input_side ? u64(out_dim >> 1u) : 64ull) * TB;
     u32 chunks = ffn >> 7u, words[8];
     const uint2* xb = reinterpret_cast<const uint2*>(down_btab) + u64(slot) * chunks * 32u + lane;
-    auto wm = trellis::map_word_pair<6u>(lane);
+    auto wm = trellis::map_word_pair<K2>(lane);
     float acc[1][4] = {}; R2_Q_DECL(q);
     u64 pol = r2_evict_pol();
-    r2_dn_prefetch(gb, lane, pol, words);
+    r2_dn_prefetch<K2>(gb, lane, pol, words);
     uint2 x = *xb;
     for (u32 c = 0; c < chunks; ++c) {
         u32 cur[8];
@@ -934,17 +936,16 @@ void R2_ENTRY(r2c_dec_dn_split_k3)(float* part, u32* cnt, R2_DEC_DN_ARGS) {
         uint2 v = x;
         if (c + 1u < chunks) {
             gb += stride;
-            r2_dn_prefetch(gb, lane, pol, words);
+            r2_dn_prefetch<K2>(gb, lane, pol, words);
             xb += 32u;
             x = *xb;
         }
 #pragma unroll
         for (u32 u = 0; u < 8; ++u) {
-            u32 fa[4], src = u * 4u + (lane & 3u);
-            u32 fb[2] = {__shfl_sync(0xffffffffu, v.x, src), __shfl_sync(0xffffffffu, v.y, src)};
-            trellis::decode_pair_words<6u, book>(__shfl_sync(0xffffffffu, cur[u], wm.i0),
+            u32 fa[4];
+            trellis::decode_pair_words<K2, book>(__shfl_sync(0xffffffffu, cur[u], wm.i0),
                 __shfl_sync(0xffffffffu, cur[u], wm.i1), 0u, wm, fa);
-            R2_SPLIT_MMA(R2_Q_ARG(acc, q), fa, fb, lane);
+            R2_SPLIT_STEP(R2_Q_ARG(acc, q), fa, v, u, lane);
         }
     }
     R2_Q_FLUSH(acc, q, lane); r2_scale_acc<book>(acc);

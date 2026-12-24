@@ -437,6 +437,7 @@ fn cuda_hh_wy_prefill() {
     );
     for src in [
         include_str!("../src/delta_hh_wy.cu"),
+        include_str!("../src/delta_hh_wy_sm70.cuh"),
         include_str!("../src/delta_hh_wy_prep.cuh"),
         include_str!("../src/delta_hh_wy_v8.cuh"),
     ] {
@@ -460,6 +461,10 @@ fn cuda_hh_wy_prefill() {
     assert_eq!(
         row_entry(&g, 256, &dev.clone().on(cuda_plat("sm_75", 64))),
         old
+    );
+    assert_eq!(
+        ents(&g, 256, &dev.clone().on(cuda_plat("sm_70", 96))),
+        vec![scan, prep, wy]
     );
     // On sm_121, TP=1 uses v16 and TP=2 single-seq uses v8.
     let (g_tp1, g_tp2) = (
@@ -580,7 +585,7 @@ fn cuda_hh_wy_prefill() {
         return;
     };
     let d = Device::guess(&settings).with_compute(Compute::Bf16);
-    if d.platform.bf16_tile().is_none() {
+    if d.platform.bf16_tile().is_none() && d.platform.arch != "sm_70" {
         return;
     }
     let ov_pos: Vec<u32> = (0..256).map(|i| i & 1).collect();

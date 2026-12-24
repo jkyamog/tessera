@@ -353,6 +353,7 @@ struct FastGemv {
     x_bf16: bool,
     y_bf16: bool,
     rocm: bool,
+    sm70: bool,
     early: bool,
     form: &'static dyn Stored,
 }
@@ -378,7 +379,7 @@ fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
 fn gemv_needs(k: &FastGemv) -> Needs {
     let smem = k.spec().smem + usize::from(k.rms_eps.is_some()) * k.warps * 4;
     Needs {
-        bf16_tile: !k.rocm,
+        bf16_tile: !k.rocm && !k.sm70,
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
             smem,
@@ -723,6 +724,7 @@ fn check_gemv(
         x_bf16,
         y_bf16,
         rocm,
+        sm70: !rocm && tessera_device::sm_arch(&tree.chip) == Some(70),
         early: tree.weighed(w_leaf),
         form: tree.node(w_leaf).form,
     };

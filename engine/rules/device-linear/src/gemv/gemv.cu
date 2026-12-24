@@ -431,9 +431,12 @@ static __device__ __forceinline__ u32 fg_mxfp8p_ld1(const void* p, u64 pol) {
 #elif GEMV_MXFP8_LOAD == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                  : "=r"(v) : "l"(p), "l"(pol));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     (void)pol;
     asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+#else
+    (void)pol;
+    asm("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(p));
 #endif
     return v;
 }
